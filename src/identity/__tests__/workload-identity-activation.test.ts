@@ -1,0 +1,210 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import type { Mock } from 'vitest'
+import { readFileSync } from 'fs'
+import { request as httpRequest } from 'http'
+import { captureWorkloadIdentityContext, resetWorkloadIdentityActivation } from '../workload-identity-activation.js'
+import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from '../credentials-endpoint.js'
+import { WorkloadIdentityCredentials, setSharedWorkloadIdentityCredentials } from '../iam-credentials.js'
+import {
+  AGENTCORE_RUNTIME_EXECUTION_ENV,
+  ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER,
+  getWorkloadIdentityContext,
+  resetWorkloadIdentityContext,
+} from '../workload-identity-context.js'
+
+const MANAGED_ENV_VARS = ['AWS_EXECUTION_ENV', ...CONTAINER_CREDENTIALS_ENV_VARS]
+
+function decorated(id: string) {
+  return {
+    credentials: {
+      accessKeyId: `AKID-${id}`,
+      secretAccessKey: `secret-${id}`,
+      sessionToken: `session-${id}`,
+      expiration: new Date(Date.now() + 60 * 60 * 1000),
+    },
+    assumedRoleArn: 'arn:aws:sts::123456789012:assumed-role/ExecutionRole/session',
+    refreshToken: `refresh-${id}`,
+    refreshTokenExpiration: new Date(Date.now() + 12 * 60 * 60 * 1000),
+  }
+}
+
+async function fetchCredentials(): Promise<{ status: number; body: Record<string, string> }> {
+  const token = readFileSync(process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE!, 'utf8')
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI!,
+      { headers: { Authorization: token } },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString()) })
+        )
+      }
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+describe('captureWorkloadIdentityContext', () => {
+  let savedEnv: Record<string, string | undefined>
+  let client: { getIamWorkloadIdentityCredentials: Mock<() => Promise<ReturnType<typeof decorated>>> }
+  let logger: { debug: Mock<(message: string) => void>; warn: Mock<(message: string) => void> }
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(MANAGED_ENV_VARS.map((name) => [name, process.env[name]]))
+    for (const name of CONTAINER_CREDENTIALS_ENV_VARS) {
+      delete process.env[name]
+    }
+    process.env.AWS_EXECUTION_ENV = AGENTCORE_RUNTIME_EXECUTION_ENV
+    resetWorkloadIdentityContext()
+    client = { getIamWorkloadIdentityCredentials: vi.fn(async () => decorated('1')) }
+    setSharedWorkloadIdentityCredentials(new WorkloadIdentityCredentials({ client }))
+    logger = { debug: vi.fn<(message: string) => void>(), warn: vi.fn<(message: string) => void>() }
+  })
+
+  afterEach(async () => {
+    await resetWorkloadIdentityActivation()
+    setSharedWorkloadIdentityCredentials(undefined)
+    resetWorkloadIdentityContext()
+    vi.restoreAllMocks()
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) {
+        delete process.env[name]
+      } else {
+        process.env[name] = value
+      }
+    }
+  })
+
+  it('does nothing when the request has no workload identity context', async () => {
+    await captureWorkloadIdentityContext({ 'x-amzn-bedrock-agentcore-runtime-session-id': 'session-a' }, 'session-a')
+
+    expect(getWorkloadIdentityContext()).toBeUndefined()
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
+    expect(client.getIamWorkloadIdentityCredentials).not.toHaveBeenCalled()
+  })
+
+  it('does nothing outside AgentCore Runtime', async () => {
+    delete process.env.AWS_EXECUTION_ENV
+
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' }, 'session-a')
+
+    expect(getWorkloadIdentityContext()).toBeUndefined()
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
+  })
+
+  it('records the context and session ID', async () => {
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: ['context-1'] }, 'session-a')
+
+    expect(getWorkloadIdentityContext()).toEqual({ encryptedContext: 'context-1', sessionId: 'session-a' })
+  })
+
+  it('starts the credentials endpoint and points the container credentials variables at it', async () => {
+    await captureWorkloadIdentityContext(
+      { [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' },
+      'session-a',
+      logger
+    )
+
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/credentials$/)
+    expect(process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE).toBeDefined()
+    const response = await fetchCredentials()
+    expect(response.status).toBe(200)
+    expect(response.body.AccessKeyId).toBe('AKID-1')
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('credentials endpoint started'))
+  })
+
+  it('starts the endpoint only once', async () => {
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' }, 'session-a')
+    const url = process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-2' }, 'session-b')
+
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBe(url)
+  })
+
+  it('prefetches credentials for each new session only', async () => {
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' }, 'session-a')
+    await vi.waitFor(() => expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledTimes(1))
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-2' }, 'session-a')
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-3' }, 'session-b')
+
+    await vi.waitFor(() => expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledTimes(2))
+    expect(client.getIamWorkloadIdentityCredentials).toHaveBeenLastCalledWith({
+      issue: { encryptedContext: 'context-3' },
+    })
+  })
+
+  it('swallows prefetch failures', async () => {
+    client.getIamWorkloadIdentityCredentials.mockRejectedValue(new Error('unavailable'))
+
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' }, 'session-a')
+
+    await vi.waitFor(() => expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalled())
+  })
+
+  it('skips the endpoint when container credentials are already configured', async () => {
+    process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI = '/v2/credentials/customer'
+
+    await captureWorkloadIdentityContext(
+      { [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' },
+      'session-a',
+      logger
+    )
+
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
+    expect(process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE).toBeUndefined()
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI).toBe('/v2/credentials/customer')
+    expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining('skipping credentials endpoint'))
+    expect(getWorkloadIdentityContext()).toEqual({ encryptedContext: 'context-1', sessionId: 'session-a' })
+  })
+
+  it('logs and continues when the endpoint cannot start', async () => {
+    vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
+
+    await captureWorkloadIdentityContext(
+      { [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' },
+      'session-a',
+      logger
+    )
+
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
+    expect(logger.warn).toHaveBeenCalledWith(
+      'reason=<address in use> | failed to start workload identity credentials endpoint'
+    )
+  })
+
+  it('does not throw when cleaning up after a failed start fails', async () => {
+    vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
+    vi.spyOn(CredentialsEndpoint.prototype, 'stop').mockRejectedValueOnce(new Error('cleanup failed'))
+
+    await expect(
+      captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' }, 'session-a', logger)
+    ).resolves.toBeUndefined()
+    expect(logger.warn).toHaveBeenCalledWith(
+      'reason=<address in use> | failed to start workload identity credentials endpoint'
+    )
+  })
+
+  it('retries starting the endpoint on the next request after a failure', async () => {
+    vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
+
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-1' }, 'session-a')
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
+    await captureWorkloadIdentityContext({ [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-2' }, 'session-a')
+
+    expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/credentials$/)
+  })
+
+  it('never logs the encrypted context', async () => {
+    await captureWorkloadIdentityContext(
+      { [ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]: 'context-secret-value' },
+      'session-a',
+      logger
+    )
+
+    const logged = [...logger.debug.mock.calls, ...logger.warn.mock.calls].flat().join(' ')
+    expect(logged).not.toContain('context-secret-value')
+  })
+})

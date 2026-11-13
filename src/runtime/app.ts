@@ -28,6 +28,7 @@ import type {
 } from './types.js'
 import { runWithContext } from './context.js'
 import { IDENTITY_WAT_HEADER } from './constants.js'
+import { captureWorkloadIdentityContext } from '../identity/workload-identity-activation.js'
 import { assertNoRouteConflict, validateHookConfig } from './hooks.js'
 import type { HookRoute, RouteId } from './hooks.js'
 import { warmupHookRoute } from './warmup.js'
@@ -449,6 +450,8 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
         return
       }
 
+      await captureWorkloadIdentityContext(request.headers, context.sessionId, request.log)
+
       // Validate request body with schema if provided
       let handlerRequest: z.infer<TSchema>
       if (this._handler.requestSchema) {
@@ -642,6 +645,8 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
       const context = this._extractContext(request)
 
       request.log.info({ sessionId: context.sessionId }, 'WebSocket connection established')
+
+      await captureWorkloadIdentityContext(request.headers, context.sessionId, request.log)
 
       // Call the user's WebSocket handler with context (guaranteed to exist since route is conditionally registered)
       await runWithContext(context, async () => {

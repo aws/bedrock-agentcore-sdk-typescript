@@ -24,5 +24,10 @@ export { withAccessToken, withApiKey, withWAT } from './wrappers.js'
 // Middleware for automatic WAT propagation on AWS SDK clients
 export { withWatPropagation } from './middleware.js'
 
+// Execution-role credentials decorated with the workload identity
+export { fromWorkloadIdentity } from './iam-credentials.js'
+export { WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
+export type { WorkloadIdentityCredentialsErrorKind } from './iam-credentials-client.js'
+
 // All type definitions
 export * from './types.js'

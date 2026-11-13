@@ -1,0 +1,369 @@
+/**
+ * Process-wide execution-role credentials decorated with the agent's workload identity.
+ *
+ * On AgentCore Runtime, every agent-bound request carries an encrypted workload identity
+ * context. The first time credentials are needed after such a request, the context is
+ * exchanged for execution-role credentials decorated with the workload identity, signed with
+ * the base execution-role credentials from the instance metadata service. The credentials are
+ * then refreshed before they expire and re-issued for each new session.
+ */
+
+import { fromInstanceMetadata, fromNodeProviderChain } from '@aws-sdk/credential-providers'
+import { IamCredentialsClient, WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
+import { getWorkloadIdentityContext, isAgentCoreRuntime } from './workload-identity-context.js'
+import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from '@aws-sdk/types'
+import type { IamCredentialsMode, IamWorkloadIdentityCredentials } from './iam-credentials-client.js'
+import type { WorkloadIdentityContext } from './workload-identity-context.js'
+
+/**
+ * AWS SDK clients treat credentials as expired this long before their expiration.
+ */
+const SDK_EXPIRY_WINDOW_MS = 5 * 60 * 1000
+
+/**
+ * Base credentials are served with at most this lifetime, inside the AWS SDK expiry window,
+ * so clients ask again on their next call and switch to decorated credentials promptly.
+ */
+const BASE_CREDENTIALS_MAX_LIFETIME_MS = 4 * 60 * 1000
+
+/**
+ * Decorated credentials are refreshed this long before they expire (or at half their
+ * lifetime, whichever comes first).
+ */
+const REFRESH_WINDOW_MS = 10 * 60 * 1000
+
+/**
+ * A refresh token is not used when it expires within this margin.
+ */
+const REFRESH_TOKEN_MARGIN_MS = 60 * 1000
+
+/**
+ * After a failed refresh, still-valid credentials are served for this long before retrying.
+ */
+const REFRESH_RETRY_DELAY_MS = 30 * 1000
+
+const DEFAULT_MAX_ATTEMPTS = 3
+const DEFAULT_BASE_RETRY_DELAY_MS = 100
+const MAX_RETRY_DELAY_MS = 2000
+
+/**
+ * Options for {@link WorkloadIdentityCredentials}.
+ */
+export interface WorkloadIdentityCredentialsOptions {
+  /**
+   * AWS region of the data plane endpoint. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`.
+   */
+  region?: string
+  /**
+   * Base execution-role credentials used to sign requests. Defaults to the instance metadata service.
+   */
+  baseCredentialsProvider?: AwsCredentialIdentityProvider
+  /**
+   * Provider used outside AgentCore Runtime. Defaults to the AWS SDK default provider chain.
+   */
+  fallbackCredentialsProvider?: AwsCredentialIdentityProvider
+  /**
+   * Client used to call the data plane. Defaults to a client signing with the base credentials.
+   */
+  client?: Pick<IamCredentialsClient, 'getIamWorkloadIdentityCredentials'>
+  /**
+   * Maximum number of attempts for throttled or failed calls.
+   */
+  maxAttempts?: number
+  /**
+   * Initial delay between attempts, doubled after each attempt.
+   */
+  baseRetryDelayMs?: number
+  /**
+   * Clock, in milliseconds since the epoch.
+   */
+  now?: () => number
+}
+
+interface DecoratedState {
+  credentials: IamWorkloadIdentityCredentials['credentials']
+  refreshToken: string
+  refreshTokenExpiration: number
+  refreshAt: number
+  sessionId: string
+}
+
+/**
+ * Shared, single-flight source of workload identity credentials.
+ *
+ * - Before any request carried a workload identity context, base credentials are returned
+ *   with a short expiry (outside AgentCore Runtime, the AWS SDK default chain is used).
+ * - Once a context was received, only decorated credentials are returned; if they cannot be
+ *   obtained, an error is thrown instead of falling back to base credentials.
+ * - If the service does not support the operation, decoration stops for the process and
+ *   base credentials are returned.
+ */
+export class WorkloadIdentityCredentials {
+  private readonly _options: WorkloadIdentityCredentialsOptions
+  private readonly _now: () => number
+  private _client: Pick<IamCredentialsClient, 'getIamWorkloadIdentityCredentials'> | undefined
+  private _baseProvider: AwsCredentialIdentityProvider | undefined
+  private _fallbackProvider: AwsCredentialIdentityProvider | undefined
+  private _baseCredentials: AwsCredentialIdentity | undefined
+  private _baseInflight: Promise<AwsCredentialIdentity> | undefined
+  private _state: DecoratedState | undefined
+  private _inflight: { sessionId: string; promise: Promise<AwsCredentialIdentity> } | undefined
+  private _unsupported = false
+
+  /**
+   * Creates a new WorkloadIdentityCredentials instance. No network calls are made until
+   * credentials are requested.
+   *
+   * @param options - Optional overrides
+   */
+  constructor(options: WorkloadIdentityCredentialsOptions = {}) {
+    this._options = options
+    this._now = options.now ?? Date.now
+    this._client = options.client
+  }
+
+  /**
+   * Returns the credentials to use for the process right now.
+   *
+   * @returns A copy of the current credentials
+   * @throws WorkloadIdentityCredentialsError when a workload identity context was received but
+   *         decorated credentials cannot be obtained
+   */
+  async getCredentials(): Promise<AwsCredentialIdentity> {
+    const context = getWorkloadIdentityContext()
+    if (!context) {
+      return isAgentCoreRuntime() ? this._getShortLivedBaseCredentials() : this._getFallbackProvider()()
+    }
+    if (this._unsupported) {
+      return { ...(await this._getBaseCredentials()) }
+    }
+
+    const state = this._state
+    if (state && state.sessionId === context.sessionId && this._now() < state.refreshAt) {
+      return { ...state.credentials }
+    }
+
+    let inflight = this._inflight
+    if (inflight && inflight.sessionId !== context.sessionId) {
+      // Credentials being obtained for another session are never returned for this one
+      await inflight.promise.catch(() => undefined)
+      return this.getCredentials()
+    }
+    if (!inflight) {
+      inflight = { sessionId: context.sessionId, promise: this._runDecoration(context) }
+      this._inflight = inflight
+    }
+    return { ...(await inflight.promise) }
+  }
+
+  private async _runDecoration(context: WorkloadIdentityContext): Promise<AwsCredentialIdentity> {
+    try {
+      return await this._decorate(context)
+    } finally {
+      this._inflight = undefined
+    }
+  }
+
+  private async _decorate(context: WorkloadIdentityContext): Promise<AwsCredentialIdentity> {
+    try {
+      const state = this._state
+      if (
+        state &&
+        state.sessionId === context.sessionId &&
+        this._now() < state.refreshTokenExpiration - REFRESH_TOKEN_MARGIN_MS
+      ) {
+        const refreshed = await this._refresh(state)
+        if (refreshed) {
+          return refreshed
+        }
+      }
+      return await this._issue(context)
+    } catch (error) {
+      if (error instanceof WorkloadIdentityCredentialsError && error.kind === 'unsupportedOperation') {
+        // The operation is not available: keep serving base credentials, as without decoration
+        this._unsupported = true
+        this._state = undefined
+        return this._getBaseCredentials()
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Refreshes the current credentials.
+   *
+   * @returns The refreshed credentials, the current ones if they stay valid after a transient
+   *          failure, or undefined when the credentials must be re-issued
+   */
+  private async _refresh(state: DecoratedState): Promise<AwsCredentialIdentity | undefined> {
+    try {
+      return this._store(await this._call({ refresh: { refreshToken: state.refreshToken } }), state.sessionId)
+    } catch (error) {
+      if (!(error instanceof WorkloadIdentityCredentialsError)) {
+        throw error
+      }
+      if (error.kind === 'invalidContext') {
+        return undefined
+      }
+      if (error.kind === 'retryable' && state.credentials.expiration.getTime() - this._now() > SDK_EXPIRY_WINDOW_MS) {
+        state.refreshAt = this._now() + REFRESH_RETRY_DELAY_MS
+        return state.credentials
+      }
+      throw error
+    }
+  }
+
+  private async _issue(context: WorkloadIdentityContext): Promise<AwsCredentialIdentity> {
+    try {
+      return this._store(await this._call({ issue: { encryptedContext: context.encryptedContext } }), context.sessionId)
+    } catch (error) {
+      // A rejected context may have been superseded by a newer request: retry once with the latest one
+      const latest = getWorkloadIdentityContext()
+      if (
+        error instanceof WorkloadIdentityCredentialsError &&
+        error.kind === 'invalidContext' &&
+        latest &&
+        latest.encryptedContext !== context.encryptedContext
+      ) {
+        return this._store(await this._call({ issue: { encryptedContext: latest.encryptedContext } }), latest.sessionId)
+      }
+      throw error
+    }
+  }
+
+  private async _call(mode: IamCredentialsMode): Promise<IamWorkloadIdentityCredentials> {
+    const client = this._getClient()
+    const maxAttempts = this._options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+    const baseDelay = this._options.baseRetryDelayMs ?? DEFAULT_BASE_RETRY_DELAY_MS
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await client.getIamWorkloadIdentityCredentials(mode)
+      } catch (error) {
+        const retryable = error instanceof WorkloadIdentityCredentialsError && error.kind === 'retryable'
+        if (!retryable || attempt >= maxAttempts) {
+          throw error
+        }
+        const delay = Math.min(MAX_RETRY_DELAY_MS, baseDelay * 2 ** (attempt - 1))
+        await sleep(delay / 2 + Math.random() * (delay / 2))
+      }
+    }
+  }
+
+  private _store(result: IamWorkloadIdentityCredentials, sessionId: string): AwsCredentialIdentity {
+    const now = this._now()
+    const expiration = result.credentials.expiration.getTime()
+    const refreshBefore = Math.min(REFRESH_WINDOW_MS, Math.max(0, expiration - now) / 2)
+    this._state = {
+      credentials: result.credentials,
+      refreshToken: result.refreshToken,
+      refreshTokenExpiration: result.refreshTokenExpiration.getTime(),
+      refreshAt: expiration - refreshBefore,
+      sessionId,
+    }
+    return result.credentials
+  }
+
+  private async _getShortLivedBaseCredentials(): Promise<AwsCredentialIdentity> {
+    const base = await this._getBaseCredentials()
+    const cap = this._now() + BASE_CREDENTIALS_MAX_LIFETIME_MS
+    const expiration = base.expiration && base.expiration.getTime() < cap ? base.expiration : new Date(cap)
+    return { ...base, expiration }
+  }
+
+  private async _getBaseCredentials(): Promise<AwsCredentialIdentity> {
+    const cached = this._baseCredentials
+    if (cached && (!cached.expiration || cached.expiration.getTime() - this._now() > SDK_EXPIRY_WINDOW_MS)) {
+      return cached
+    }
+    if (!this._baseInflight) {
+      this._baseInflight = this._fetchBaseCredentials()
+    }
+    return this._baseInflight
+  }
+
+  private async _fetchBaseCredentials(): Promise<AwsCredentialIdentity> {
+    try {
+      this._baseProvider ??= this._options.baseCredentialsProvider ?? fromInstanceMetadata()
+      this._baseCredentials = await this._baseProvider()
+      return this._baseCredentials
+    } finally {
+      this._baseInflight = undefined
+    }
+  }
+
+  private _getFallbackProvider(): AwsCredentialIdentityProvider {
+    this._fallbackProvider ??= this._options.fallbackCredentialsProvider ?? fromNodeProviderChain()
+    return this._fallbackProvider
+  }
+
+  private _getClient(): Pick<IamCredentialsClient, 'getIamWorkloadIdentityCredentials'> {
+    if (!this._client) {
+      const region = this._options.region ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION
+      if (!region) {
+        throw new WorkloadIdentityCredentialsError(
+          'AWS region must be specified via AWS_REGION or AWS_DEFAULT_REGION environment variable',
+          'failed'
+        )
+      }
+      // Always sign with the base credentials, never with the default chain, which may resolve to these credentials
+      this._client = new IamCredentialsClient({
+        region,
+        credentialsProvider: (): Promise<AwsCredentialIdentity> => this._getBaseCredentials(),
+      })
+    }
+    return this._client
+  }
+}
+
+let sharedCredentials: WorkloadIdentityCredentials | undefined
+
+/**
+ * Returns the process-wide {@link WorkloadIdentityCredentials} instance.
+ *
+ * @returns The shared instance
+ */
+export function getSharedWorkloadIdentityCredentials(): WorkloadIdentityCredentials {
+  sharedCredentials ??= new WorkloadIdentityCredentials()
+  return sharedCredentials
+}
+
+/**
+ * Replaces the process-wide instance.
+ *
+ * @param credentials - Instance to use, or undefined to create a new default instance on next use
+ * @internal
+ */
+export function setSharedWorkloadIdentityCredentials(credentials: WorkloadIdentityCredentials | undefined): void {
+  sharedCredentials = credentials
+}
+
+/**
+ * Creates a credential provider that returns the execution-role credentials decorated with
+ * the agent's workload identity, shared by the whole process.
+ *
+ * Pass it as `credentials` to any AWS SDK client. Before the first request carrying a workload
+ * identity context, it returns base credentials with a short expiry so that clients ask again
+ * promptly. Outside AgentCore Runtime, it returns the AWS SDK default provider chain credentials.
+ *
+ * @returns An AWS SDK credential provider
+ *
+ * @example
+ * ```typescript
+ * import { S3Client } from '@aws-sdk/client-s3'
+ * import { fromWorkloadIdentity } from 'bedrock-agentcore/identity'
+ *
+ * const s3 = new S3Client({ credentials: fromWorkloadIdentity() })
+ * ```
+ */
+export function fromWorkloadIdentity(): AwsCredentialIdentityProvider {
+  const provider = async (): Promise<AwsCredentialIdentity> => getSharedWorkloadIdentityCredentials().getCredentials()
+  // The shared instance already caches per session. Marking the provider memoized stops AWS SDK
+  // clients from caching on top of it, so clients created early switch as soon as a session starts.
+  return Object.assign(provider, { memoized: true })
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve): void => {
+    globalThis.setTimeout(resolve, ms)
+  })
+}

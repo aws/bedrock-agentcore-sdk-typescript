@@ -5,11 +5,18 @@ import { AgentEvent, InMemoryTaskStore, ServerCallContext as A2AServerCallContex
 import type { ExecutionEventBus, RequestContext, ServerCallContext, TaskStore } from '@a2a-js/sdk/server'
 import type { Task } from '@a2a-js/sdk'
 
-import { buildA2AApp, serveA2A } from '../app.js'
+import { bedrockCallContextBuilder, buildA2AApp, serveA2A } from '../app.js'
 import type { A2ALogger } from '../app.js'
 import { buildAgentCard } from '../agent-card.js'
 import { getContext } from '../../context.js'
 import type { RequestContext as BedrockRequestContext } from '../../types.js'
+import { captureWorkloadIdentityContext } from '../../../identity/workload-identity-activation.js'
+
+vi.mock('../../../identity/workload-identity-activation.js', () => ({
+  captureWorkloadIdentityContext: vi.fn(async () => {}),
+}))
+
+const ENCRYPTED_CONTEXT_HEADER = 'x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context'
 
 /**
  * Trivial executor that records the ambient runtime context it observes,
@@ -19,7 +26,10 @@ class RecordingExecutor {
   observed: BedrockRequestContext | undefined
   observedState: Map<string, unknown> | undefined
 
+  executed = false
+
   async execute(requestContext: RequestContext, eventBus: ExecutionEventBus): Promise<void> {
+    this.executed = true
     this.observed = getContext()
     this.observedState = requestContext.context.state
     const { taskId, contextId } = requestContext
@@ -88,6 +98,7 @@ describe('serveA2A', () => {
   afterEach(() => {
     while (servers.length > 0) servers.pop()?.close()
     vi.unstubAllEnvs()
+    vi.mocked(captureWorkloadIdentityContext).mockClear()
   })
 
   describe('agent card handling', () => {
@@ -324,6 +335,92 @@ describe('serveA2A', () => {
       expect(response.status).toBe(200)
       expect(executor.observedState?.get('custom')).toBe('yes')
       expect(executor.observedState?.has('requestId')).toBe(false)
+    })
+  })
+
+  describe('workload identity context capture', () => {
+    it('captures the request headers with the session ID before the executor runs', async () => {
+      const executor = new RecordingExecutor()
+      let executedBeforeCapture: boolean | undefined
+      vi.mocked(captureWorkloadIdentityContext).mockImplementationOnce(async () => {
+        executedBeforeCapture = executor.executed
+      })
+      const logger: A2ALogger = {
+        fatal: vi.fn(),
+        error: vi.fn(),
+        warn: vi.fn(),
+        info: vi.fn(),
+        debug: vi.fn(),
+        trace: vi.fn(),
+        child: () => logger,
+      }
+      const server = await serve({ executor, logger })
+
+      const response = await fetch(`http://127.0.0.1:${listenPort(server)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-amzn-bedrock-agentcore-runtime-session-id': 'sess-wi',
+          [ENCRYPTED_CONTEXT_HEADER]: 'encrypted-context',
+        },
+        body: sendMessageBody('msg-wi'),
+      })
+
+      expect(response.status).toBe(200)
+      expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
+        expect.objectContaining({ [ENCRYPTED_CONTEXT_HEADER]: 'encrypted-context' }),
+        'sess-wi',
+        logger
+      )
+      expect(executedBeforeCapture).toBe(false)
+      expect(executor.executed).toBe(true)
+    })
+
+    it('does not capture non-POST requests', async () => {
+      const server = await serve()
+
+      await fetch(`http://127.0.0.1:${listenPort(server)}/ping`)
+
+      expect(captureWorkloadIdentityContext).not.toHaveBeenCalled()
+    })
+
+    it('keeps the encrypted context out of ServerCallContext.state headers', async () => {
+      const executor = new RecordingExecutor()
+      const server = await serve({ executor })
+
+      const response = await fetch(`http://127.0.0.1:${listenPort(server)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-amzn-bedrock-agentcore-runtime-session-id': 'sess-wi',
+          [ENCRYPTED_CONTEXT_HEADER]: 'encrypted-context',
+        },
+        body: sendMessageBody('msg-wi-state'),
+      })
+
+      expect(response.status).toBe(200)
+      const headers = executor.observedState!.get('headers') as Record<string, string>
+      expect(Object.keys(headers)).not.toContain(ENCRYPTED_CONTEXT_HEADER)
+      expect(headers['x-amzn-bedrock-agentcore-runtime-session-id']).toBe('sess-wi')
+      expect(headers['content-type']).toBe('application/json')
+      expect(Object.values(executor.observed!.headers)).not.toContain('encrypted-context')
+    })
+
+    it('matches the encrypted context header case-insensitively and keeps every other header', () => {
+      const context = bedrockCallContextBuilder({
+        extensions: undefined,
+        user: undefined,
+        headers: {
+          'X-Amzn-Bedrock-AgentCore-Runtime-Encrypted-Workload-Identity-Context': 'encrypted-context',
+          'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': 'sess-mixed',
+          Authorization: 'Bearer token',
+        },
+      })
+
+      expect(context.state.get('headers')).toEqual({
+        'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': 'sess-mixed',
+        Authorization: 'Bearer token',
+      })
     })
   })
 
