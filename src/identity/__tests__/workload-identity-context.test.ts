@@ -9,9 +9,12 @@ import {
 } from '../workload-identity-context.js'
 import { runWithContext } from '../../runtime/context.js'
 import type { RequestContext } from '../../runtime/types.js'
+import { attachEncryptedWorkloadIdentityContext } from '../../runtime/workload-identity-store.js'
 
 function requestContext(encryptedWorkloadIdentityContext: string | undefined): RequestContext {
-  return { sessionId: 'session-a', headers: {}, encryptedWorkloadIdentityContext, log: {} as RequestContext['log'] }
+  const context: RequestContext = { sessionId: 'session-a', headers: {}, log: {} as RequestContext['log'] }
+  attachEncryptedWorkloadIdentityContext(context, encryptedWorkloadIdentityContext)
+  return context
 }
 
 describe('workload identity context', () => {

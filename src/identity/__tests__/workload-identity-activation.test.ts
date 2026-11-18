@@ -6,6 +6,7 @@ import { captureWorkloadIdentityContext, resetWorkloadIdentityActivation } from 
 import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from '../credentials-endpoint.js'
 import { runWithContext } from '../../runtime/context.js'
 import type { RequestContext } from '../../runtime/types.js'
+import { attachEncryptedWorkloadIdentityContext } from '../../runtime/workload-identity-store.js'
 import { WorkloadIdentityCredentials, setSharedWorkloadIdentityCredentials } from '../iam-credentials.js'
 import { WorkloadIdentityCredentialsError } from '../iam-credentials-client.js'
 import {
@@ -31,7 +32,9 @@ function decorated(id: string) {
 }
 
 function requestContext(encryptedWorkloadIdentityContext: string, sessionId: string) {
-  return { encryptedWorkloadIdentityContext, sessionId }
+  const context = { sessionId, headers: {}, log: {} as RequestContext['log'] }
+  attachEncryptedWorkloadIdentityContext(context, encryptedWorkloadIdentityContext)
+  return context
 }
 
 async function fetchCredentials(): Promise<{ status: number; body: Record<string, string> }> {
@@ -233,11 +236,7 @@ describe('captureWorkloadIdentityContext', () => {
     client.getIamWorkloadIdentityCredentials.mockImplementation(async (mode?: unknown) =>
       decorated((mode as { issue: { encryptedContext: string } }).issue.encryptedContext === 'context-2' ? '2' : '1')
     )
-    const first = {
-      ...requestContext('context-1', 'session-a'),
-      headers: {},
-      log: {} as RequestContext['log'],
-    }
+    const first = requestContext('context-1', 'session-a')
     await runWithContext(first, () => captureWorkloadIdentityContext(first))
     await captureWorkloadIdentityContext(requestContext('context-2', 'session-b'))
 

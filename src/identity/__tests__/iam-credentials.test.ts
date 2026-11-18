@@ -17,6 +17,7 @@ import {
 } from '../workload-identity-context.js'
 import { runWithContext } from '../../runtime/context.js'
 import type { RequestContext } from '../../runtime/types.js'
+import { attachEncryptedWorkloadIdentityContext } from '../../runtime/workload-identity-store.js'
 
 const HOUR = 60 * 60 * 1000
 const MINUTE = 60 * 1000
@@ -39,12 +40,8 @@ function decorated(id: string, now: number, lifetimeMs = HOUR, refreshLifetimeMs
 }
 
 function inRequest<T>(encryptedWorkloadIdentityContext: string | undefined, sessionId: string, fn: () => T): T {
-  const context: RequestContext = {
-    sessionId,
-    headers: {},
-    encryptedWorkloadIdentityContext,
-    log: {} as RequestContext['log'],
-  }
+  const context: RequestContext = { sessionId, headers: {}, log: {} as RequestContext['log'] }
+  attachEncryptedWorkloadIdentityContext(context, encryptedWorkloadIdentityContext)
   return runWithContext(context, fn)
 }
 
@@ -309,17 +306,23 @@ describe('WorkloadIdentityCredentials', () => {
 
   describe('unsupported operation', () => {
     let warn: Mock<(message: string) => void>
+    let debug: Mock<(message: string) => void>
 
     function createLogged(): WorkloadIdentityCredentials {
       warn = vi.fn<(message: string) => void>()
+      debug = vi.fn<(message: string) => void>()
       return new WorkloadIdentityCredentials({
         client,
         baseCredentialsProvider: baseProvider,
         fallbackCredentialsProvider: fallbackProvider,
         baseRetryDelayMs: 1,
         now: () => now,
-        logger: { warn },
+        logger: { warn, debug },
       })
+    }
+
+    function retryDelay(message: string): number {
+      return Number(/retry_in_ms=<(\d+)>/.exec(message)![1])
     }
 
     it('serves short-lived base credentials and logs a warning', async () => {
@@ -363,14 +366,31 @@ describe('WorkloadIdentityCredentials', () => {
 
       for (let attempt = 0; attempt < 6; attempt++) {
         await credentials.getCredentials()
-        const delay = Number(/retry_in_ms=<(\d+)>/.exec(warn.mock.lastCall![0])![1])
+        // The first fallback is a warning, later retries are debug messages
+        const delay = retryDelay((attempt === 0 ? warn : debug).mock.lastCall![0])
         delays.push(delay)
         now += delay
       }
 
       expect(delays).toEqual([30000, 60000, 120000, 240000, 300000, 300000])
       expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledTimes(6)
-      expect(warn).toHaveBeenCalledTimes(6)
+    })
+
+    it('warns on the first fallback only and logs later retries at debug', async () => {
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+      const credentials = createLogged()
+
+      await credentials.getCredentials()
+      now += 30 * 1000
+      await credentials.getCredentials()
+      now += 60 * 1000
+      await credentials.getCredentials()
+
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(debug).toHaveBeenCalledTimes(2)
+      expect(debug.mock.calls[0]![0]).toContain('retry_in_ms=<60000>')
+      expect(debug.mock.calls[1]![0]).toContain('retry_in_ms=<120000>')
     })
 
     it('serves decorated credentials and logs once the operation is supported again', async () => {
@@ -387,6 +407,7 @@ describe('WorkloadIdentityCredentials', () => {
       expect(second.accessKeyId).toBe('AKID-1')
       expect(warn).toHaveBeenCalledTimes(2)
       expect(warn.mock.calls[1]![0]).toContain('supported again')
+      expect(debug).not.toHaveBeenCalled()
     })
 
     it('restarts the backoff from its initial delay after recovering', async () => {
@@ -406,7 +427,23 @@ describe('WorkloadIdentityCredentials', () => {
       recordWorkloadIdentityContext('context-2', 'session-b')
       await credentials.getCredentials()
 
+      // A new fallback after recovery warns again, with the initial delay
+      expect(warn).toHaveBeenCalledTimes(3)
       expect(warn.mock.lastCall![0]).toContain('retry_in_ms=<30000>')
+    })
+
+    it('drops debug messages for a logger without debug', async () => {
+      const onlyWarn = vi.fn<(message: string) => void>()
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+      const credentials = create()
+      credentials.setLogger({ warn: onlyWarn })
+
+      await credentials.getCredentials()
+      now += 30 * 1000
+      await expect(credentials.getCredentials()).resolves.toMatchObject({ accessKeyId: 'AKID-base' })
+
+      expect(onlyWarn).toHaveBeenCalledTimes(1)
     })
 
     it('logs to console.warn without a logger', async () => {

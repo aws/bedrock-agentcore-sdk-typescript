@@ -17,6 +17,7 @@ import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from './credentia
 import { getSharedWorkloadIdentityCredentials } from './iam-credentials.js'
 import { WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
 import { isAgentCoreRuntime, recordWorkloadIdentityContext } from './workload-identity-context.js'
+import { getEncryptedWorkloadIdentityContext } from '../runtime/workload-identity-store.js'
 import type { RequestContext } from '../runtime/types.js'
 
 /**
@@ -44,10 +45,11 @@ let endpointStart: Promise<void> | undefined
  * @throws WorkloadIdentityCredentialsError when the credentials endpoint cannot be started
  */
 export async function captureWorkloadIdentityContext(
-  context: Pick<RequestContext, 'sessionId' | 'encryptedWorkloadIdentityContext'>,
+  context: Pick<RequestContext, 'sessionId'>,
   logger?: ActivationLogger
 ): Promise<void> {
-  const { encryptedWorkloadIdentityContext: encryptedContext, sessionId } = context
+  const encryptedContext = getEncryptedWorkloadIdentityContext(context)
+  const sessionId = context.sessionId
   if (!isAgentCoreRuntime() || !encryptedContext) {
     return
   }

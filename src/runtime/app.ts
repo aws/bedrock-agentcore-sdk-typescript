@@ -27,7 +27,11 @@ import type {
   HealthStatus,
 } from './types.js'
 import { runWithContext } from './context.js'
-import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER, IDENTITY_WAT_HEADER } from './constants.js'
+import { IDENTITY_WAT_HEADER } from './constants.js'
+import {
+  attachEncryptedWorkloadIdentityContext,
+  readEncryptedWorkloadIdentityContext,
+} from './workload-identity-store.js'
 import { captureWorkloadIdentityContext } from '../identity/workload-identity-activation.js'
 import { assertNoRouteConflict, validateHookConfig } from './hooks.js'
 import type { HookRoute, RouteId } from './hooks.js'
@@ -715,19 +719,17 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
       | string
       | undefined
 
-    // Extract the encrypted workload identity context (if present)
-    const encryptedWorkloadIdentityContext = request.headers[ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER] as
-      | string
-      | undefined
-
-    return {
+    const context: RequestContext = {
       sessionId,
       headers: filteredHeaders,
       workloadAccessToken,
-      encryptedWorkloadIdentityContext,
       requestId,
       oauth2CallbackUrl,
       log: request.log,
     }
+    // The encrypted workload identity context is opaque and only used by the SDK: it is kept
+    // off the context object handlers receive, in an internal store keyed by that object
+    attachEncryptedWorkloadIdentityContext(context, readEncryptedWorkloadIdentityContext(request.headers))
+    return context
   }
 }

@@ -95,7 +95,7 @@ export interface WorkloadIdentityCredentialsOptions {
    */
   now?: () => number
   /**
-   * Logger for warnings. Defaults to `console.warn`.
+   * Logger for warnings and debug messages. Defaults to `console.warn` for warnings, debug dropped.
    */
   logger?: WorkloadIdentityLogger
 }
@@ -117,7 +117,7 @@ interface DecoratedState {
  *   obtained, an error is thrown instead of falling back to base credentials.
  * - If the service does not support the operation, base credentials with a short expiry are
  *   returned and decoration is retried after a backoff, growing up to a few minutes. A warning
- *   is logged on each change.
+ *   is logged on the first fallback and on recovery; retries in between are logged at debug.
  */
 export class WorkloadIdentityCredentials {
   private readonly _options: WorkloadIdentityCredentialsOptions
@@ -250,13 +250,18 @@ export class WorkloadIdentityCredentials {
       UNSUPPORTED_MAX_BACKOFF_MS,
       UNSUPPORTED_INITIAL_BACKOFF_MS * 2 ** Math.min(this._unsupportedCount, 30)
     )
+    const message =
+      `${describeCredentialsError(error)}, retry_in_ms=<${backoff}> | workload identity credentials operation ` +
+      'not supported, serving base credentials'
+    // Warn on the first fallback only; later retries that are still unsupported are logged at debug
+    if (this._unsupportedCount === 0) {
+      this._warn(message)
+    } else {
+      this._debug(message)
+    }
     this._unsupportedCount++
     this._unsupportedUntil = this._now() + backoff
     this._state = undefined
-    this._warn(
-      `${describeCredentialsError(error)}, retry_in_ms=<${backoff}> | workload identity credentials operation ` +
-        'not supported, serving base credentials'
-    )
     return this._getShortLivedBaseCredentials()
   }
 
@@ -267,6 +272,11 @@ export class WorkloadIdentityCredentials {
       this._warn('workload identity credentials operation supported again, serving decorated credentials')
     }
     return credentials
+  }
+
+  private _debug(message: string): void {
+    // Without a logger, debug messages are dropped, as console.debug would be noise by default
+    this._logger?.debug?.(message)
   }
 
   private _warn(message: string): void {

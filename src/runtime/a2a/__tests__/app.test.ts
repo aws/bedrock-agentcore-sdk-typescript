@@ -11,6 +11,7 @@ import { buildAgentCard } from '../agent-card.js'
 import { getContext, runWithContext } from '../../context.js'
 import type { RequestContext as BedrockRequestContext } from '../../types.js'
 import { captureWorkloadIdentityContext } from '../../../identity/workload-identity-activation.js'
+import { getEncryptedWorkloadIdentityContext } from '../../workload-identity-store.js'
 
 vi.mock('../../../identity/workload-identity-activation.js', () => ({
   captureWorkloadIdentityContext: vi.fn(async () => {}),
@@ -373,10 +374,13 @@ describe('serveA2A', () => {
 
       expect(response.status).toBe(200)
       expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
-        expect.objectContaining({ sessionId: 'sess-wi', encryptedWorkloadIdentityContext: 'encrypted-context' }),
+        expect.objectContaining({ sessionId: 'sess-wi' }),
         logger
       )
-      expect(executor.observed!.encryptedWorkloadIdentityContext).toBe('encrypted-context')
+      // Attached internally to the ambient context, but not visible on it
+      expect(getEncryptedWorkloadIdentityContext(executor.observed)).toBe('encrypted-context')
+      expect(Reflect.ownKeys(executor.observed!)).not.toContain('encryptedWorkloadIdentityContext')
+      expect(JSON.stringify({ ...executor.observed, log: undefined })).not.toContain('encrypted-context')
       expect(executedBeforeCapture).toBe(false)
       expect(executor.executed).toBe(true)
     })

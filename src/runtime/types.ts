@@ -40,14 +40,6 @@ export interface RequestContext {
   workloadAccessToken?: string | undefined
 
   /**
-   * Encrypted workload identity context attached by AgentCore Runtime.
-   * Set by RuntimeApp when the encrypted workload identity context header is present.
-   * Opaque: it is only exchanged with AgentCore Identity for execution-role credentials
-   * decorated with the workload identity (see `fromWorkloadIdentity()`). Never log it.
-   */
-  encryptedWorkloadIdentityContext?: string | undefined
-
-  /**
    * Request ID for tracing and log correlation.
    * Extracted from X-Amzn-Bedrock-AgentCore-Runtime-Request-Id header
    * or auto-generated if not provided.

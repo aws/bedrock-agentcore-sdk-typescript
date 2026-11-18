@@ -21,6 +21,10 @@ import { extractA2AContext } from './headers.js'
 import { getContext, runWithContext } from '../context.js'
 import { captureWorkloadIdentityContext } from '../../identity/workload-identity-activation.js'
 import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../constants.js'
+import {
+  attachEncryptedWorkloadIdentityContext,
+  readEncryptedWorkloadIdentityContext,
+} from '../workload-identity-store.js'
 import type { HealthStatus, RequestContext } from '../types.js'
 
 /**
@@ -215,6 +219,8 @@ export function buildA2AApp(options: BuildA2AAppOptions): Express {
       return
     }
     const context: RequestContext = { ...extractA2AContext(req.headers), log: asFastifyLogger(logger) }
+    // Kept off the context object executors see, as on the HTTP protocol path
+    attachEncryptedWorkloadIdentityContext(context, readEncryptedWorkloadIdentityContext(req.headers))
     // A synchronous throw from runWithContext or next must reach Express, not become an unhandled rejection
     void captureWorkloadIdentityContext(context, logger)
       .then(() => runWithContext(context, next), next)

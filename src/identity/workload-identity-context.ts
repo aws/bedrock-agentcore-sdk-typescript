@@ -1,8 +1,8 @@
 /**
  * Workload identity context that AgentCore Runtime attaches to every agent-bound request.
  *
- * The runtime apps put it on the request context (`RequestContext.encryptedWorkloadIdentityContext`),
- * read with `getContext()`. The latest one is also kept for the process, for credential requests
+ * The runtime apps attach it to the request context in an internal store, read back with
+ * `getContext()`; it is not exposed to handlers. The latest one is also kept for the process, for credential requests
  * made outside a request scope, such as those served by the local credentials endpoint.
  *
  * The value is opaque to the SDK: it is only ever forwarded to AgentCore Identity to obtain
@@ -10,12 +10,14 @@
  */
 
 import { getContext } from '../runtime/context.js'
+import { getEncryptedWorkloadIdentityContext } from '../runtime/workload-identity-store.js'
 
 /**
  * Logger for workload identity credentials warnings. Never given a context, credential or token.
  */
 export interface WorkloadIdentityLogger {
   warn(message: string): void
+  debug?(message: string): void
 }
 
 /**
@@ -82,7 +84,7 @@ export function getRequestWorkloadIdentityContext(): WorkloadIdentityContext | u
     return undefined
   }
   const context = getContext()
-  const encryptedContext = context?.encryptedWorkloadIdentityContext
+  const encryptedContext = getEncryptedWorkloadIdentityContext(context)
   return context && encryptedContext ? { encryptedContext, sessionId: context.sessionId } : undefined
 }
 

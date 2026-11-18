@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { InvocationHandler, WebSocketHandler } from '../types.js'
 import { BedrockAgentCoreApp } from '../app.js'
 import { getContext } from '../context.js'
+import { getEncryptedWorkloadIdentityContext } from '../workload-identity-store.js'
 import { captureWorkloadIdentityContext } from '../../identity/workload-identity-activation.js'
 
 // Mock fastify module
@@ -42,6 +43,15 @@ vi.mock('@fastify/websocket', () => {
 vi.mock('../../identity/workload-identity-activation.js', () => ({
   captureWorkloadIdentityContext: vi.fn(async () => {}),
 }))
+
+function expectHidden(context: object, value: string): void {
+  // Customers must not see the encrypted workload identity context on the context they receive
+  expect(Reflect.ownKeys(context)).not.toContain('encryptedWorkloadIdentityContext')
+  expect(JSON.stringify(context)).not.toContain(value)
+  expect(Object.values(context).flatMap((v) => (v && typeof v === 'object' ? Object.values(v) : [v]))).not.toContain(
+    value
+  )
+}
 
 describe('BedrockAgentCoreApp', () => {
   let Fastify: any
@@ -1655,9 +1665,11 @@ describe('BedrockAgentCoreApp', () => {
       await invocationHandler({ body: {}, headers, log }, mockReply)
 
       expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
-        expect.objectContaining({ sessionId: 'session-123', encryptedWorkloadIdentityContext: 'encrypted-context' }),
+        expect.objectContaining({ sessionId: 'session-123' }),
         log
       )
+      const captured = vi.mocked(captureWorkloadIdentityContext).mock.calls[0]![0]
+      expect(getEncryptedWorkloadIdentityContext(captured)).toBe('encrypted-context')
       expect(calls).toEqual(['capture', 'handler'])
     })
 
@@ -1681,10 +1693,12 @@ describe('BedrockAgentCoreApp', () => {
       expect(mockHandler).toHaveBeenCalledWith({}, expect.objectContaining({ headers: {} }))
     })
 
-    it('puts the encrypted context on the request context, readable with getContext()', async () => {
+    it('attaches the encrypted context to the request context internally, readable with getContext()', async () => {
       let observed: string | undefined
-      const mockHandler = vi.fn(async () => {
-        observed = getContext()?.encryptedWorkloadIdentityContext
+      let ambient: unknown
+      const mockHandler = vi.fn(async (_request: unknown, _context: unknown) => {
+        ambient = getContext()
+        observed = getEncryptedWorkloadIdentityContext(getContext())
         return {}
       })
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
@@ -1702,11 +1716,10 @@ describe('BedrockAgentCoreApp', () => {
       }
       await invocationHandler(mockReq, { send: vi.fn(), status: vi.fn().mockReturnThis() })
 
-      expect(mockHandler).toHaveBeenCalledWith(
-        {},
-        expect.objectContaining({ encryptedWorkloadIdentityContext: 'encrypted-context' })
-      )
       expect(observed).toBe('encrypted-context')
+      const handlerContext = mockHandler.mock.calls[0]![1] as object
+      expect(ambient).toBe(handlerContext)
+      expectHidden(handlerContext, 'encrypted-context')
     })
 
     it('leaves the encrypted context undefined when the header is absent', async () => {
@@ -1720,10 +1733,8 @@ describe('BedrockAgentCoreApp', () => {
       const mockReq = { body: {}, headers: { 'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123' } }
       await invocationHandler(mockReq, { send: vi.fn(), status: vi.fn().mockReturnThis() })
 
-      expect(mockHandler).toHaveBeenCalledWith(
-        {},
-        expect.objectContaining({ encryptedWorkloadIdentityContext: undefined })
-      )
+      const handlerContext = (mockHandler.mock.calls[0] as unknown[])[1] as { sessionId: string }
+      expect(getEncryptedWorkloadIdentityContext(handlerContext)).toBeUndefined()
     })
 
     it('fails the request without invoking the handler when activation fails', async () => {
@@ -1774,17 +1785,15 @@ describe('BedrockAgentCoreApp', () => {
       await app['_handleWebSocket']({ close: vi.fn() } as any, { headers, log } as any)
 
       expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
-        expect.objectContaining({
-          sessionId: 'ws-session-123',
-          encryptedWorkloadIdentityContext: 'encrypted-context',
-        }),
+        expect.objectContaining({ sessionId: 'ws-session-123' }),
         log
       )
-      expect(websocketHandler).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ encryptedWorkloadIdentityContext: 'encrypted-context' })
-      )
+      const captured = vi.mocked(captureWorkloadIdentityContext).mock.calls[0]![0]
+      expect(getEncryptedWorkloadIdentityContext(captured)).toBe('encrypted-context')
       expect(websocketHandler).toHaveBeenCalled()
+      const handlerContext = (websocketHandler.mock.calls[0] as unknown[])[1] as object
+      expect(handlerContext).toBe(captured)
+      expectHidden(handlerContext, 'encrypted-context')
     })
   })
 })
