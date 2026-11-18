@@ -2,8 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import {
   AGENTCORE_RUNTIME_EXECUTION_ENV,
   getRequestWorkloadIdentityContext,
+  getSessionGeneration,
   getWorkloadIdentityContext,
   isAgentCoreRuntime,
+  observeSession,
   recordWorkloadIdentityContext,
   resetWorkloadIdentityContext,
 } from '../workload-identity-context.js'
@@ -49,6 +51,24 @@ describe('workload identity context', () => {
     expect(recordWorkloadIdentityContext('context-1', 'session-a')).toBe(true)
     expect(recordWorkloadIdentityContext('context-2', 'session-a')).toBe(false)
     expect(recordWorkloadIdentityContext('context-3', 'session-b')).toBe(true)
+  })
+
+  it('counts new sessions, with or without a context', () => {
+    expect(getSessionGeneration()).toBe(0)
+
+    expect(observeSession('session-a')).toBe(true)
+    expect(observeSession('session-a')).toBe(false)
+    expect(observeSession('')).toBe(false)
+    recordWorkloadIdentityContext('context-1', 'session-a')
+    expect(getSessionGeneration()).toBe(1)
+
+    recordWorkloadIdentityContext('context-2', 'session-b')
+    expect(getSessionGeneration()).toBe(2)
+    expect(observeSession('session-c')).toBe(true)
+    expect(getSessionGeneration()).toBe(3)
+
+    resetWorkloadIdentityContext()
+    expect(getSessionGeneration()).toBe(0)
   })
 
   it('detects AgentCore Runtime from AWS_EXECUTION_ENV', () => {

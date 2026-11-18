@@ -6,7 +6,8 @@
  * needed after such a request, the context is exchanged for execution-role credentials
  * decorated with the workload identity, signed with the base execution-role credentials from
  * the instance metadata service. The credentials are then refreshed before they expire and
- * re-issued for each new session.
+ * re-issued for each new session. Base credentials are also read again for each new session,
+ * so that they always belong to the environment the session runs in.
  */
 
 import { fromInstanceMetadata, fromNodeProviderChain } from '@aws-sdk/credential-providers'
@@ -17,6 +18,7 @@ import {
 } from './iam-credentials-client.js'
 import {
   getRequestWorkloadIdentityContext,
+  getSessionGeneration,
   getWorkloadIdentityContext,
   isAgentCoreRuntime,
 } from './workload-identity-context.js'
@@ -111,8 +113,8 @@ interface DecoratedState {
 /**
  * Shared, single-flight source of workload identity credentials.
  *
- * - Before any request carried a workload identity context, base credentials are returned
- *   with a short expiry (outside AgentCore Runtime, the AWS SDK default chain is used).
+ * - Before any request carried a workload identity context, base credentials of the current
+ *   session are returned with a short expiry (outside AgentCore Runtime, the AWS SDK default chain is used).
  * - Once a context was received, only decorated credentials are returned; if they cannot be
  *   obtained, an error is thrown instead of falling back to base credentials.
  * - If the service does not support the operation, base credentials with a short expiry are
@@ -123,10 +125,10 @@ export class WorkloadIdentityCredentials {
   private readonly _options: WorkloadIdentityCredentialsOptions
   private readonly _now: () => number
   private _client: Pick<IamCredentialsClient, 'getIamWorkloadIdentityCredentials'> | undefined
-  private _baseProvider: AwsCredentialIdentityProvider | undefined
+  private _baseProvider: { provider: AwsCredentialIdentityProvider; generation: number } | undefined
   private _fallbackProvider: AwsCredentialIdentityProvider | undefined
-  private _baseCredentials: AwsCredentialIdentity | undefined
-  private _baseInflight: Promise<AwsCredentialIdentity> | undefined
+  private _baseCredentials: { credentials: AwsCredentialIdentity; generation: number } | undefined
+  private _baseInflight: { promise: Promise<AwsCredentialIdentity>; generation: number } | undefined
   private _state: DecoratedState | undefined
   private _inflight: { sessionId: string; promise: Promise<AwsCredentialIdentity> } | undefined
   private _logger: WorkloadIdentityLogger | undefined
@@ -368,25 +370,54 @@ export class WorkloadIdentityCredentials {
     return { ...base, expiration }
   }
 
+  /**
+   * Returns the base execution-role credentials, read again for each new session: a new session
+   * may run in a different environment, for example after a restore from a snapshot, so base
+   * credentials read for an earlier session are never reused. Used both to serve base
+   * credentials and to sign data plane calls.
+   */
   private async _getBaseCredentials(): Promise<AwsCredentialIdentity> {
+    const generation = getSessionGeneration()
     const cached = this._baseCredentials
-    if (cached && (!cached.expiration || cached.expiration.getTime() - this._now() > SDK_EXPIRY_WINDOW_MS)) {
-      return cached
+    if (
+      cached &&
+      cached.generation === generation &&
+      (!cached.credentials.expiration || cached.credentials.expiration.getTime() - this._now() > SDK_EXPIRY_WINDOW_MS)
+    ) {
+      return cached.credentials
     }
-    if (!this._baseInflight) {
-      this._baseInflight = this._fetchBaseCredentials()
+    // A read started for an earlier session is never returned for this one
+    if (this._baseInflight?.generation !== generation) {
+      this._baseInflight = { promise: this._fetchBaseCredentials(generation), generation }
     }
-    return this._baseInflight
+    return this._baseInflight.promise
   }
 
-  private async _fetchBaseCredentials(): Promise<AwsCredentialIdentity> {
+  private async _fetchBaseCredentials(generation: number): Promise<AwsCredentialIdentity> {
     try {
-      this._baseProvider ??= this._options.baseCredentialsProvider ?? fromInstanceMetadata()
-      this._baseCredentials = await this._baseProvider()
-      return this._baseCredentials
+      const credentials = await this._getBaseProvider(generation)()
+      if (generation === getSessionGeneration()) {
+        this._baseCredentials = { credentials, generation }
+      }
+      return credentials
     } finally {
-      this._baseInflight = undefined
+      if (this._baseInflight?.generation === generation) {
+        this._baseInflight = undefined
+      }
     }
+  }
+
+  private _getBaseProvider(generation: number): AwsCredentialIdentityProvider {
+    if (this._options.baseCredentialsProvider) {
+      return this._options.baseCredentialsProvider
+    }
+    // The instance metadata provider keeps its last credentials to fall back on when a read
+    // fails: create a new one for each session so that credentials of an earlier session are
+    // never served again
+    if (this._baseProvider?.generation !== generation) {
+      this._baseProvider = { provider: fromInstanceMetadata(), generation }
+    }
+    return this._baseProvider.provider
   }
 
   private _getFallbackProvider(): AwsCredentialIdentityProvider {

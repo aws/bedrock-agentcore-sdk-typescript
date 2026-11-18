@@ -15,6 +15,7 @@ import { WorkloadIdentityCredentials, setSharedWorkloadIdentityCredentials } fro
 import { WorkloadIdentityCredentialsError } from '../iam-credentials-client.js'
 import {
   AGENTCORE_RUNTIME_EXECUTION_ENV,
+  getSessionGeneration,
   getWorkloadIdentityContext,
   resetWorkloadIdentityContext,
 } from '../workload-identity-context.js'
@@ -99,10 +100,19 @@ describe('captureWorkloadIdentityContext', () => {
     expect(client.getIamWorkloadIdentityCredentials).not.toHaveBeenCalled()
   })
 
+  it('records the session of a request without a context', async () => {
+    await captureWorkloadIdentityContext({ sessionId: 'session-a' })
+    await captureWorkloadIdentityContext({ sessionId: 'session-b' })
+
+    expect(getSessionGeneration()).toBe(2)
+    expect(getWorkloadIdentityContext()).toBeUndefined()
+  })
+
   it('does nothing outside AgentCore Runtime', async () => {
     delete process.env.AWS_EXECUTION_ENV
 
     await captureWorkloadIdentityContext(requestContext('context-1', 'session-a'))
+    expect(getSessionGeneration()).toBe(0)
 
     expect(getWorkloadIdentityContext()).toBeUndefined()
     expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()

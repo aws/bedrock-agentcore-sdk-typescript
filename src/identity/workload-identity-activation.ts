@@ -15,7 +15,7 @@
 import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from './credentials-endpoint.js'
 import { getSharedWorkloadIdentityCredentials } from './iam-credentials.js'
 import { WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
-import { isAgentCoreRuntime, recordWorkloadIdentityContext } from './workload-identity-context.js'
+import { isAgentCoreRuntime, observeSession, recordWorkloadIdentityContext } from './workload-identity-context.js'
 import { getEncryptedWorkloadIdentityContext } from '../runtime/workload-identity-store.js'
 import type { RequestContext } from '../runtime/types.js'
 
@@ -35,7 +35,8 @@ let startupAttempt: Promise<void> | undefined
  * Records the workload identity context of an agent-bound request and activates workload
  * identity credentials for the process.
  *
- * No-op outside AgentCore Runtime or when the request carries no workload identity context.
+ * No-op outside AgentCore Runtime. A request without a workload identity context only records
+ * its session, so that base credentials are read again for each new session.
  * Fails closed: when the credentials endpoint cannot be started, the error is logged and thrown,
  * so that the request fails instead of AWS SDK clients silently falling back to undecorated
  * credentials. The next request retries.
@@ -48,9 +49,14 @@ export async function captureWorkloadIdentityContext(
   context: Pick<RequestContext, 'sessionId'>,
   logger?: ActivationLogger
 ): Promise<void> {
-  const encryptedContext = getEncryptedWorkloadIdentityContext(context)
+  if (!isAgentCoreRuntime()) {
+    return
+  }
   const sessionId = context.sessionId
-  if (!isAgentCoreRuntime() || !encryptedContext) {
+  // Every request's session is observed, so that base credentials are read again for each new session
+  observeSession(sessionId)
+  const encryptedContext = getEncryptedWorkloadIdentityContext(context)
+  if (!encryptedContext) {
     return
   }
 

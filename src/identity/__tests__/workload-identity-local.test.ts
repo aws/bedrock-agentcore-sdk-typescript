@@ -82,6 +82,7 @@ describe('workload identity credentials (local)', () => {
   let dataPlaneBehavior: (call: DataPlaneCall, response: ServerResponse) => void
   let redirectTarget: () => void = (): void => {}
   let dataPlaneUrl: string
+  let imdsAccessKeyId: string
   let app: BedrockAgentCoreApp
   let fastify: any
 
@@ -102,7 +103,7 @@ describe('workload identity credentials (local)', () => {
       if (request.url === '/latest/meta-data/iam/security-credentials/ExecutionRole') {
         sendJson(response, 200, {
           Code: 'Success',
-          AccessKeyId: 'AKIDBASE',
+          AccessKeyId: imdsAccessKeyId,
           SecretAccessKey: 'base-secret',
           Token: 'base-session-token',
           Expiration: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
@@ -191,6 +192,7 @@ describe('workload identity credentials (local)', () => {
       delete process.env[name]
     }
     dataPlaneCalls = []
+    imdsAccessKeyId = 'AKIDBASE'
     let counter = 0
     dataPlaneBehavior = (_call, response): void => {
       counter++
@@ -280,6 +282,22 @@ describe('workload identity credentials (local)', () => {
     // The default chain keeps the credentials it resolved at startup until they near expiry
     expect((await startupChain()).accessKeyId).toBe('AKIDBASE')
     expect((await startupProvider()).accessKeyId).toBe('AKIDDECORATED1')
+  })
+
+  it('uses the base credentials of the restored environment after a restore from a snapshot', async () => {
+    // The endpoint starts while the snapshot is built and serves that environment's base credentials
+    await startWorkloadIdentityCredentialsEndpoint()
+    expect((await fromNodeProviderChain()()).accessKeyId).toBe('AKIDBASE')
+
+    // After the restore, the instance metadata service returns the new environment's credentials
+    imdsAccessKeyId = 'AKIDRESTORED'
+    const control = await invoke('session-control')
+    expect(control.body).toEqual({ accessKeyId: 'AKIDRESTORED' })
+
+    const decorated = await invoke('session-restored', 'encrypted-context-1')
+    expect(decorated.body).toEqual({ accessKeyId: 'AKIDDECORATED1' })
+    expect(dataPlaneCalls).toHaveLength(1)
+    expect(dataPlaneCalls[0]!.authorization).toMatch(/Credential=AKIDRESTORED\//)
   })
 
   it('re-decorates for a new session but not for new requests of the same session', async () => {

@@ -41,6 +41,8 @@ export interface WorkloadIdentityContext {
 }
 
 let latestContext: WorkloadIdentityContext | undefined
+let observedSessionId: string | undefined
+let sessionGeneration = 0
 
 /**
  * Returns whether the process runs on AgentCore Runtime.
@@ -61,7 +63,37 @@ export function isAgentCoreRuntime(): boolean {
 export function recordWorkloadIdentityContext(encryptedContext: string, sessionId: string): boolean {
   const isNewSession = latestContext?.sessionId !== sessionId
   latestContext = { encryptedContext, sessionId }
+  observeSession(sessionId)
   return isNewSession
+}
+
+/**
+ * Records the session of an agent-bound request, whether or not it carries a workload identity
+ * context.
+ *
+ * A new session may run in a different environment than the previous one, for example after
+ * the process was restored from a snapshot, so credentials read for an earlier session, such as
+ * the base execution-role credentials, must be read again.
+ *
+ * @param sessionId - Session ID of the request
+ * @returns True when the session ID differs from the previously observed one
+ */
+export function observeSession(sessionId: string): boolean {
+  if (!sessionId || sessionId === observedSessionId) {
+    return false
+  }
+  observedSessionId = sessionId
+  sessionGeneration++
+  return true
+}
+
+/**
+ * Returns a counter incremented on each new session observed by the process, 0 before the first.
+ *
+ * @returns The current session generation
+ */
+export function getSessionGeneration(): number {
+  return sessionGeneration
 }
 
 /**
@@ -95,4 +127,6 @@ export function getRequestWorkloadIdentityContext(): WorkloadIdentityContext | u
  */
 export function resetWorkloadIdentityContext(): void {
   latestContext = undefined
+  observedSessionId = undefined
+  sessionGeneration = 0
 }

@@ -12,6 +12,7 @@ import { WorkloadIdentityCredentialsError } from '../iam-credentials-client.js'
 import type { IamCredentialsMode, IamWorkloadIdentityCredentials } from '../iam-credentials-client.js'
 import {
   AGENTCORE_RUNTIME_EXECUTION_ENV,
+  observeSession,
   recordWorkloadIdentityContext,
   resetWorkloadIdentityContext,
 } from '../workload-identity-context.js'
@@ -698,6 +699,140 @@ describe('WorkloadIdentityCredentials', () => {
       recordWorkloadIdentityContext('context-2', 'session-b')
 
       await expect(credentials.getCredentials()).rejects.toMatchObject({ kind: 'accessDenied' })
+    })
+  })
+
+  describe('restore from a snapshot', () => {
+    function baseSequence(...ids: string[]): void {
+      for (const id of ids) {
+        baseProvider.mockResolvedValueOnce({
+          accessKeyId: `AKID-${id}`,
+          secretAccessKey: `secret-${id}`,
+          sessionToken: `session-${id}`,
+          expiration: new Date(now + 6 * HOUR),
+        })
+      }
+    }
+
+    it('serves the base credentials of the current session after a restore', async () => {
+      baseSequence('snapshot', 'restored')
+      const credentials = create()
+
+      const atStartup = await credentials.getCredentials()
+      observeSession('session-restored')
+      const afterRestore = await credentials.getCredentials()
+
+      expect(atStartup.accessKeyId).toBe('AKID-snapshot')
+      expect(afterRestore.accessKeyId).toBe('AKID-restored')
+      expect(afterRestore.expiration).toEqual(new Date(START + 4 * MINUTE))
+      expect(baseProvider).toHaveBeenCalledTimes(2)
+    })
+
+    it('reads base credentials once per session', async () => {
+      const credentials = create()
+      observeSession('session-a')
+
+      await credentials.getCredentials()
+      await credentials.getCredentials()
+      observeSession('session-a')
+      await credentials.getCredentials()
+
+      expect(baseProvider).toHaveBeenCalledTimes(1)
+    })
+
+    it('never returns a base read started for an earlier session', async () => {
+      let resolveSnapshot!: (value: { accessKeyId: string; secretAccessKey: string }) => void
+      baseProvider.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveSnapshot = resolve
+        })
+      )
+      baseSequence('restored')
+      const credentials = create()
+
+      const atStartup = credentials.getCredentials()
+      observeSession('session-restored')
+      const afterRestore = credentials.getCredentials()
+      resolveSnapshot({ accessKeyId: 'AKID-snapshot', secretAccessKey: 'secret-snapshot' })
+
+      expect((await atStartup).accessKeyId).toBe('AKID-snapshot')
+      expect((await afterRestore).accessKeyId).toBe('AKID-restored')
+      expect((await credentials.getCredentials()).accessKeyId).toBe('AKID-restored')
+    })
+
+    it('does not reuse decorated credentials of the session that built the snapshot', async () => {
+      recordWorkloadIdentityContext('context-build', 'session-build')
+      client.getIamWorkloadIdentityCredentials
+        .mockResolvedValueOnce(decorated('build', now))
+        .mockResolvedValueOnce(decorated('restored', now))
+      const credentials = create()
+
+      expect((await credentials.getCredentials()).accessKeyId).toBe('AKID-build')
+      recordWorkloadIdentityContext('context-restored', 'session-restored')
+      const restored = await credentials.getCredentials()
+
+      expect(restored.accessKeyId).toBe('AKID-restored')
+      expect(modes()).toEqual([
+        { issue: { encryptedContext: 'context-build' } },
+        { issue: { encryptedContext: 'context-restored' } },
+      ])
+    })
+
+    it('signs the exchange with the base credentials of the current session', async () => {
+      baseSequence('snapshot', 'restored')
+      const savedRegion = process.env.AWS_REGION
+      process.env.AWS_REGION = 'us-west-2'
+      const authorizations: string[] = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: unknown, init: { headers: Record<string, string> }) => {
+          authorizations.push(init.headers.authorization ?? init.headers.Authorization ?? '')
+          return new globalThis.Response(
+            JSON.stringify({
+              credentials: {
+                accessKeyId: 'AKID-decorated',
+                secretAccessKey: 'secret-decorated',
+                sessionToken: 'session-decorated',
+                expiration: (now + HOUR) / 1000,
+              },
+              assumedRoleArn: 'arn:aws:sts::123456789012:assumed-role/ExecutionRole/session',
+              refreshToken: 'refresh-decorated',
+              refreshTokenExpiration: (now + 12 * HOUR) / 1000,
+            }),
+            { status: 200 }
+          )
+        })
+      )
+      try {
+        const credentials = new WorkloadIdentityCredentials({
+          baseCredentialsProvider: baseProvider,
+          fallbackCredentialsProvider: fallbackProvider,
+          now: () => now,
+        })
+
+        expect((await credentials.getCredentials()).accessKeyId).toBe('AKID-snapshot')
+        recordWorkloadIdentityContext('context-restored', 'session-restored')
+        expect((await credentials.getCredentials()).accessKeyId).toBe('AKID-decorated')
+
+        expect(authorizations).toHaveLength(1)
+        expect(authorizations[0]).toContain('Credential=AKID-restored/')
+      } finally {
+        vi.unstubAllGlobals()
+        if (savedRegion === undefined) {
+          delete process.env.AWS_REGION
+        } else {
+          process.env.AWS_REGION = savedRegion
+        }
+      }
+    })
+
+    it('creates a new instance metadata provider for each session', () => {
+      const credentials = new WorkloadIdentityCredentials()
+      const getBaseProvider = (generation: number): unknown => credentials['_getBaseProvider'](generation)
+
+      const first = getBaseProvider(0)
+      expect(getBaseProvider(0)).toBe(first)
+      expect(getBaseProvider(1)).not.toBe(first)
     })
   })
 
