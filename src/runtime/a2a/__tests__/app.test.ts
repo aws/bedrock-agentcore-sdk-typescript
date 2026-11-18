@@ -8,13 +8,18 @@ import type { Task } from '@a2a-js/sdk'
 import { bedrockCallContextBuilder, buildA2AApp, serveA2A } from '../app.js'
 import type { A2ALogger } from '../app.js'
 import { buildAgentCard } from '../agent-card.js'
-import { getContext } from '../../context.js'
+import { getContext, runWithContext } from '../../context.js'
 import type { RequestContext as BedrockRequestContext } from '../../types.js'
 import { captureWorkloadIdentityContext } from '../../../identity/workload-identity-activation.js'
 
 vi.mock('../../../identity/workload-identity-activation.js', () => ({
   captureWorkloadIdentityContext: vi.fn(async () => {}),
 }))
+
+vi.mock('../../context.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../context.js')>()
+  return { ...actual, runWithContext: vi.fn(actual.runWithContext) }
+})
 
 const ENCRYPTED_CONTEXT_HEADER = 'x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context'
 
@@ -374,6 +379,44 @@ describe('serveA2A', () => {
       expect(executor.observed!.encryptedWorkloadIdentityContext).toBe('encrypted-context')
       expect(executedBeforeCapture).toBe(false)
       expect(executor.executed).toBe(true)
+    })
+
+    it('fails the request when the workload identity context cannot be activated', async () => {
+      const executor = new RecordingExecutor()
+      vi.mocked(captureWorkloadIdentityContext).mockRejectedValueOnce(new Error('activation failed'))
+      const server = await serve({ executor })
+
+      const response = await fetch(`http://127.0.0.1:${listenPort(server)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [ENCRYPTED_CONTEXT_HEADER]: 'encrypted-context' },
+        body: sendMessageBody('msg-wi-fail'),
+      })
+
+      expect(response.status).toBe(500)
+      expect(executor.executed).toBe(false)
+    })
+
+    it('passes a synchronous throw after activation to Express instead of leaving it unhandled', async () => {
+      const unhandled = vi.fn()
+      process.on('unhandledRejection', unhandled)
+      vi.mocked(runWithContext).mockImplementationOnce(() => {
+        throw new Error('context failure')
+      })
+      const server = await serve()
+
+      try {
+        const response = await fetch(`http://127.0.0.1:${listenPort(server)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: sendMessageBody('msg-sync-throw'),
+        })
+
+        expect(response.status).toBe(500)
+        await new Promise((resolve) => globalThis.setTimeout(resolve, 0))
+        expect(unhandled).not.toHaveBeenCalled()
+      } finally {
+        process.off('unhandledRejection', unhandled)
+      }
     })
 
     it('does not capture non-POST requests', async () => {

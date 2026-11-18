@@ -76,6 +76,8 @@ describe('workload identity credentials (local)', () => {
   let dataPlane: Server
   let dataPlaneCalls: DataPlaneCall[]
   let dataPlaneBehavior: (call: DataPlaneCall, response: ServerResponse) => void
+  let redirectTarget: () => void = (): void => {}
+  let dataPlaneUrl: string
   let app: BedrockAgentCoreApp
   let fastify: any
 
@@ -108,6 +110,11 @@ describe('workload identity credentials (local)', () => {
 
     dataPlane = createServer((request, response) => {
       void (async (): Promise<void> => {
+        if (request.url === '/redirect-target') {
+          redirectTarget()
+          sendJson(response, 500, {})
+          return
+        }
         if (request.method !== 'POST' || request.url !== GET_IAM_WORKLOAD_IDENTITY_CREDENTIALS_PATH) {
           sendJson(response, 404, { __type: 'UnknownOperationException' })
           return
@@ -123,7 +130,7 @@ describe('workload identity credentials (local)', () => {
     })
 
     const imdsUrl = await listen(imds)
-    const dataPlaneUrl = await listen(dataPlane)
+    dataPlaneUrl = await listen(dataPlane)
     savedEnv = Object.fromEntries(
       [
         ...Object.keys(ISOLATED_ENV),
@@ -272,6 +279,24 @@ describe('workload identity credentials (local)', () => {
 
     expect(response.status).toBe(500)
     await expect(fromWorkloadIdentity()()).rejects.toMatchObject({ kind: 'accessDenied' })
+  })
+
+  it('fails closed without following a redirect from the data plane', { timeout: 20000 }, async () => {
+    let redirectTargetHit = false
+    redirectTarget = (): void => {
+      redirectTargetHit = true
+    }
+    dataPlaneBehavior = (_call, response): void => {
+      response.writeHead(307, { location: `${dataPlaneUrl}/redirect-target` })
+      response.end()
+    }
+
+    const response = await invoke('session-a', 'encrypted-context-1')
+
+    expect(response.status).toBe(500)
+    expect(dataPlaneCalls.length).toBeGreaterThan(0)
+    expect(redirectTargetHit).toBe(false)
+    await expect(fromWorkloadIdentity()()).rejects.toMatchObject({ kind: 'failed' })
   })
 
   it('falls back to base credentials when the operation is not supported', async () => {

@@ -219,6 +219,22 @@ describe('IamCredentialsClient', () => {
         'unsupportedOperation',
         'UnknownOperationException',
       ],
+      [
+        404,
+        { __type: 'com.example#UnknownOperationException' },
+        {},
+        'unsupportedOperation',
+        'UnknownOperationException',
+      ],
+      [
+        400,
+        {},
+        { 'x-amzn-errortype': 'UnknownOperationException:http://example.com/' },
+        'unsupportedOperation',
+        'UnknownOperationException',
+      ],
+      [400, { __type: 'NotAnUnknownOperationException' }, {}, 'invalidContext', 'NotAnUnknownOperationException'],
+      [400, { __type: 'unknownoperationexception' }, {}, 'invalidContext', 'unknownoperationexception'],
       [404, { Code: 'NotFound' }, {}, 'failed', 'NotFound'],
     ])('maps status %i to its error kind', async (status, body, headers, kind, errorType) => {
       fetchMock.mockResolvedValueOnce(jsonResponse(status, body, headers))
@@ -249,6 +265,21 @@ describe('IamCredentialsClient', () => {
       await expect(
         createClient().getIamWorkloadIdentityCredentials({ issue: { encryptedContext: 'encrypted-context' } })
       ).rejects.toMatchObject({ kind: 'retryable', statusCode: undefined })
+    })
+
+    it('refuses to follow redirects', async () => {
+      await createClient().getIamWorkloadIdentityCredentials({ issue: { encryptedContext: 'encrypted-context' } })
+
+      const [, init] = fetchMock.mock.calls[0]!
+      expect(init).toMatchObject({ redirect: 'error' })
+    })
+
+    it('maps a refused redirect to a non-retryable error', async () => {
+      fetchMock.mockRejectedValueOnce(new TypeError('fetch failed', { cause: new Error('unexpected redirect') }))
+
+      await expect(
+        createClient().getIamWorkloadIdentityCredentials({ issue: { encryptedContext: 'encrypted-context' } })
+      ).rejects.toMatchObject({ kind: 'failed', statusCode: undefined })
     })
 
     it('maps base credentials failures to retryable errors', async () => {

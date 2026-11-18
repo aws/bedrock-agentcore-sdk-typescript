@@ -1726,6 +1726,28 @@ describe('BedrockAgentCoreApp', () => {
       )
     })
 
+    it('fails the request without invoking the handler when activation fails', async () => {
+      vi.mocked(captureWorkloadIdentityContext).mockRejectedValueOnce(
+        new Error('workload identity credentials endpoint could not be started')
+      )
+      const mockHandler = vi.fn(async () => ({}))
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
+      const mockApp = app['_app'] as any
+      app['_setupRoutes']()
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const mockReply = { send: vi.fn(), status: vi.fn().mockReturnThis(), raw: { headersSent: false } }
+      const headers = {
+        'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123',
+        [encryptedContextHeader]: 'encrypted-context',
+      }
+      await invocationHandler({ body: {}, headers }, mockReply)
+
+      expect(mockReply.status).toHaveBeenCalledWith(500)
+      expect(mockHandler).not.toHaveBeenCalled()
+    })
+
     it('does not capture requests rejected for a missing session ID', async () => {
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: vi.fn() } })
       const mockApp = app['_app'] as any

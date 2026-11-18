@@ -215,7 +215,10 @@ export function buildA2AApp(options: BuildA2AAppOptions): Express {
       return
     }
     const context: RequestContext = { ...extractA2AContext(req.headers), log: asFastifyLogger(logger) }
-    void captureWorkloadIdentityContext(context, logger).then(() => runWithContext(context, next), next)
+    // A synchronous throw from runWithContext or next must reach Express, not become an unhandled rejection
+    void captureWorkloadIdentityContext(context, logger)
+      .then(() => runWithContext(context, next), next)
+      .catch(next)
   })
 
   app.use(

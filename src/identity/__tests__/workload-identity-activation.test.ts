@@ -7,6 +7,7 @@ import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from '../credenti
 import { runWithContext } from '../../runtime/context.js'
 import type { RequestContext } from '../../runtime/types.js'
 import { WorkloadIdentityCredentials, setSharedWorkloadIdentityCredentials } from '../iam-credentials.js'
+import { WorkloadIdentityCredentialsError } from '../iam-credentials-client.js'
 import {
   AGENTCORE_RUNTIME_EXECUTION_ENV,
   getWorkloadIdentityContext,
@@ -157,10 +158,12 @@ describe('captureWorkloadIdentityContext', () => {
     expect(getWorkloadIdentityContext()).toEqual({ encryptedContext: 'context-1', sessionId: 'session-a' })
   })
 
-  it('logs and continues when the endpoint cannot start', async () => {
+  it('logs and fails closed when the endpoint cannot start', async () => {
     vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
 
-    await captureWorkloadIdentityContext(requestContext('context-1', 'session-a'), logger)
+    await expect(
+      captureWorkloadIdentityContext(requestContext('context-1', 'session-a'), logger)
+    ).rejects.toMatchObject({ name: 'WorkloadIdentityCredentialsError', kind: 'failed' })
 
     expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
     expect(logger.warn).toHaveBeenCalledWith(
@@ -168,13 +171,24 @@ describe('captureWorkloadIdentityContext', () => {
     )
   })
 
-  it('does not throw when cleaning up after a failed start fails', async () => {
+  it('fails every request waiting on a failed start', async () => {
+    vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
+
+    const results = await Promise.allSettled([
+      captureWorkloadIdentityContext(requestContext('context-1', 'session-a')),
+      captureWorkloadIdentityContext(requestContext('context-2', 'session-a')),
+    ])
+
+    expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected'])
+  })
+
+  it('still fails closed when cleaning up after a failed start fails', async () => {
     vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
     vi.spyOn(CredentialsEndpoint.prototype, 'stop').mockRejectedValueOnce(new Error('cleanup failed'))
 
     await expect(
       captureWorkloadIdentityContext(requestContext('context-1', 'session-a'), logger)
-    ).resolves.toBeUndefined()
+    ).rejects.toMatchObject({ kind: 'failed' })
     expect(logger.warn).toHaveBeenCalledWith(
       'reason=<address in use> | failed to start workload identity credentials endpoint'
     )
@@ -183,11 +197,36 @@ describe('captureWorkloadIdentityContext', () => {
   it('retries starting the endpoint on the next request after a failure', async () => {
     vi.spyOn(CredentialsEndpoint.prototype, 'start').mockRejectedValueOnce(new Error('address in use'))
 
-    await captureWorkloadIdentityContext(requestContext('context-1', 'session-a'))
+    await expect(captureWorkloadIdentityContext(requestContext('context-1', 'session-a'))).rejects.toThrow()
     expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toBeUndefined()
     await captureWorkloadIdentityContext(requestContext('context-2', 'session-a'))
 
     expect(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/credentials$/)
+  })
+
+  it('logs endpoint failures to the activation logger', async () => {
+    client.getIamWorkloadIdentityCredentials.mockRejectedValue(
+      new WorkloadIdentityCredentialsError('denied', 'accessDenied', {
+        statusCode: 403,
+        errorType: 'AccessDeniedException',
+      })
+    )
+    await captureWorkloadIdentityContext(requestContext('context-1', 'session-a'), logger)
+
+    const response = await fetchCredentials()
+
+    expect(response.status).toBe(500)
+    expect(logger.warn).toHaveBeenCalledWith(
+      'kind=<accessDenied>, status_code=<403>, error_type=<AccessDeniedException> | failed to serve workload identity credentials'
+    )
+  })
+
+  it('gives the activation logger to the shared credentials', async () => {
+    const setLogger = vi.spyOn(WorkloadIdentityCredentials.prototype, 'setLogger')
+
+    await captureWorkloadIdentityContext(requestContext('context-1', 'session-a'), logger)
+
+    expect(setLogger).toHaveBeenCalledWith(logger)
   })
 
   it('serves the latest session from the endpoint even when started inside a request scope', async () => {

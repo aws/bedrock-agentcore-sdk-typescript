@@ -13,6 +13,8 @@ import { timingSafeEqual } from 'crypto'
 import type { IncomingMessage, Server, ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import type { AwsCredentialIdentity } from '@aws-sdk/types'
+import { describeCredentialsError } from './iam-credentials-client.js'
+import type { WorkloadIdentityLogger } from './workload-identity-context.js'
 
 /**
  * Environment variables used by AWS SDKs to locate container credentials.
@@ -53,6 +55,7 @@ export interface CredentialsEndpointInfo {
  */
 export class CredentialsEndpoint {
   private readonly _getCredentials: () => Promise<AwsCredentialIdentity>
+  private readonly _logger: WorkloadIdentityLogger | undefined
   private _server: Server | undefined
   private _token: Buffer | undefined
   private _tokenDir: string | undefined
@@ -61,9 +64,11 @@ export class CredentialsEndpoint {
    * Creates a new CredentialsEndpoint.
    *
    * @param getCredentials - Source of the credentials to serve
+   * @param logger - Optional logger for failures to obtain credentials
    */
-  constructor(getCredentials: () => Promise<AwsCredentialIdentity>) {
+  constructor(getCredentials: () => Promise<AwsCredentialIdentity>, logger?: WorkloadIdentityLogger) {
     this._getCredentials = getCredentials
+    this._logger = logger
   }
 
   /**
@@ -140,7 +145,9 @@ export class CredentialsEndpoint {
         Token: credentials.sessionToken ?? '',
         Expiration: (credentials.expiration ?? new Date(Date.now() + FALLBACK_EXPIRATION_MS)).toISOString(),
       })
-    } catch {
+    } catch (error) {
+      // Callers only see a generic 500: the reason is logged, without the context or credentials
+      this._logger?.warn(`${describeCredentialsError(error)} | failed to serve workload identity credentials`)
       send(response, 500, { Code: 'CredentialsUnavailable', Message: 'workload identity credentials are unavailable' })
     }
   }

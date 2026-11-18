@@ -308,23 +308,141 @@ describe('WorkloadIdentityCredentials', () => {
   })
 
   describe('unsupported operation', () => {
-    it('stops decorating and serves base credentials for the process', async () => {
+    let warn: Mock<(message: string) => void>
+
+    function createLogged(): WorkloadIdentityCredentials {
+      warn = vi.fn<(message: string) => void>()
+      return new WorkloadIdentityCredentials({
+        client,
+        baseCredentialsProvider: baseProvider,
+        fallbackCredentialsProvider: fallbackProvider,
+        baseRetryDelayMs: 1,
+        now: () => now,
+        logger: { warn },
+      })
+    }
+
+    it('serves short-lived base credentials and logs a warning', async () => {
       recordWorkloadIdentityContext('context-1', 'session-a')
       client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
-      const credentials = create()
+      const credentials = createLogged()
 
       const first = await credentials.getCredentials()
-      recordWorkloadIdentityContext('context-2', 'session-b')
-      const second = await credentials.getCredentials()
 
-      expect(first.accessKeyId).toBe('AKID-base')
-      expect(second).toEqual({
+      expect(first).toEqual({
         accessKeyId: 'AKID-base',
         secretAccessKey: 'secret-base',
         sessionToken: 'session-base',
-        expiration: new Date(START + 6 * HOUR),
+        expiration: new Date(START + 4 * MINUTE),
       })
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]![0]).toContain('kind=<unsupportedOperation>, status_code=<404>')
+      expect(warn.mock.calls[0]![0]).toContain('retry_in_ms=<30000>')
+      expect(warn.mock.calls[0]![0]).not.toContain('context-1')
+    })
+
+    it('does not call the service again until the backoff elapses', async () => {
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+      const credentials = createLogged()
+
+      await credentials.getCredentials()
+      now += 29 * 1000
+      recordWorkloadIdentityContext('context-2', 'session-b')
+      const second = await credentials.getCredentials()
+
+      expect(second.accessKeyId).toBe('AKID-base')
       expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledTimes(1)
+    })
+
+    it('retries after an exponential backoff capped at five minutes', async () => {
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+      const credentials = createLogged()
+      const delays: number[] = []
+
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await credentials.getCredentials()
+        const delay = Number(/retry_in_ms=<(\d+)>/.exec(warn.mock.lastCall![0])![1])
+        delays.push(delay)
+        now += delay
+      }
+
+      expect(delays).toEqual([30000, 60000, 120000, 240000, 300000, 300000])
+      expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledTimes(6)
+      expect(warn).toHaveBeenCalledTimes(6)
+    })
+
+    it('serves decorated credentials and logs once the operation is supported again', async () => {
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials
+        .mockRejectedValueOnce(error('unsupportedOperation', 404))
+        .mockResolvedValueOnce(decorated('1', now + 30 * 1000))
+      const credentials = createLogged()
+
+      await credentials.getCredentials()
+      now += 30 * 1000
+      const second = await credentials.getCredentials()
+
+      expect(second.accessKeyId).toBe('AKID-1')
+      expect(warn).toHaveBeenCalledTimes(2)
+      expect(warn.mock.calls[1]![0]).toContain('supported again')
+    })
+
+    it('restarts the backoff from its initial delay after recovering', async () => {
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials
+        .mockRejectedValueOnce(error('unsupportedOperation', 404))
+        .mockRejectedValueOnce(error('unsupportedOperation', 404))
+        .mockResolvedValueOnce(decorated('1', START))
+        .mockRejectedValueOnce(error('unsupportedOperation', 404))
+      const credentials = createLogged()
+
+      await credentials.getCredentials()
+      now += 30 * 1000
+      await credentials.getCredentials()
+      now += 60 * 1000
+      await credentials.getCredentials()
+      recordWorkloadIdentityContext('context-2', 'session-b')
+      await credentials.getCredentials()
+
+      expect(warn.mock.lastCall![0]).toContain('retry_in_ms=<30000>')
+    })
+
+    it('logs to console.warn without a logger', async () => {
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+
+      await create().getCredentials()
+
+      expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining('not supported'))
+      consoleWarn.mockRestore()
+    })
+
+    it('prefers the logger given in the options over a later one', async () => {
+      const later = vi.fn<(message: string) => void>()
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+      const credentials = createLogged()
+      credentials.setLogger({ warn: later })
+
+      await credentials.getCredentials()
+
+      expect(warn).toHaveBeenCalled()
+      expect(later).not.toHaveBeenCalled()
+    })
+
+    it('uses a logger set later when none was given in the options', async () => {
+      const later = vi.fn<(message: string) => void>()
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockRejectedValue(error('unsupportedOperation', 404))
+      const credentials = create()
+      credentials.setLogger({ warn: later })
+
+      await credentials.getCredentials()
+
+      expect(later).toHaveBeenCalledWith(expect.stringContaining('not supported'))
     })
   })
 

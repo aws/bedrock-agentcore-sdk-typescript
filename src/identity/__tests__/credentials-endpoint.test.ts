@@ -8,6 +8,7 @@ import { networkInterfaces } from 'os'
 import { dirname } from 'path'
 import { CredentialsEndpoint, CREDENTIALS_ENDPOINT_PATH, readOsEntropy } from '../credentials-endpoint.js'
 import type { CredentialsEndpointInfo } from '../credentials-endpoint.js'
+import { WorkloadIdentityCredentialsError } from '../iam-credentials-client.js'
 
 interface HttpResult {
   status: number
@@ -145,6 +146,50 @@ describe('CredentialsEndpoint', () => {
       Code: 'CredentialsUnavailable',
       Message: 'workload identity credentials are unavailable',
     })
+  })
+
+  it('logs the kind, status code and error type of a failure, never its message or cause', async () => {
+    const warn = vi.fn<(message: string) => void>()
+    const logged = new CredentialsEndpoint(getCredentials, { warn })
+    const loggedInfo = await logged.start()
+    try {
+      getCredentials.mockRejectedValueOnce(
+        new WorkloadIdentityCredentialsError('encrypted-context-value', 'accessDenied', {
+          statusCode: 403,
+          errorType: 'AccessDeniedException',
+          cause: new Error('session-token-value'),
+        })
+      )
+
+      const response = await get(loggedInfo.url, { Authorization: readFileSync(loggedInfo.tokenFile, 'utf8') })
+
+      expect(response.status).toBe(500)
+      expect(warn).toHaveBeenCalledWith(
+        'kind=<accessDenied>, status_code=<403>, error_type=<AccessDeniedException> | failed to serve workload identity credentials'
+      )
+      const messages = warn.mock.calls.flat().join(' ')
+      expect(messages).not.toContain('encrypted-context-value')
+      expect(messages).not.toContain('session-token-value')
+    } finally {
+      await logged.stop()
+    }
+  })
+
+  it('logs only the error name of other failures', async () => {
+    const warn = vi.fn<(message: string) => void>()
+    const logged = new CredentialsEndpoint(getCredentials, { warn })
+    const loggedInfo = await logged.start()
+    try {
+      getCredentials.mockRejectedValueOnce(new TypeError('secret details'))
+
+      await get(loggedInfo.url, { Authorization: readFileSync(loggedInfo.tokenFile, 'utf8') })
+
+      expect(warn).toHaveBeenCalledWith(
+        'kind=<unknown>, error=<TypeError> | failed to serve workload identity credentials'
+      )
+    } finally {
+      await logged.stop()
+    }
   })
 
   it('does not crash the process on later server errors', async () => {

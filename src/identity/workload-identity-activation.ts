@@ -15,6 +15,7 @@
 
 import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from './credentials-endpoint.js'
 import { getSharedWorkloadIdentityCredentials } from './iam-credentials.js'
+import { WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
 import { isAgentCoreRuntime, recordWorkloadIdentityContext } from './workload-identity-context.js'
 import type { RequestContext } from '../runtime/types.js'
 
@@ -34,11 +35,13 @@ let endpointStart: Promise<void> | undefined
  * identity credentials for the process.
  *
  * No-op outside AgentCore Runtime or when the request carries no workload identity context.
- * Never throws: failures to start the credentials endpoint are logged and the exported
- * credential provider keeps working.
+ * Fails closed: when the credentials endpoint cannot be started, the error is logged and thrown,
+ * so that the request fails instead of AWS SDK clients silently falling back to undecorated
+ * credentials. The next request retries.
  *
  * @param context - Request context, as built by the runtime app
- * @param logger - Optional logger
+ * @param logger - Optional logger, also used for later workload identity credentials warnings
+ * @throws WorkloadIdentityCredentialsError when the credentials endpoint cannot be started
  */
 export async function captureWorkloadIdentityContext(
   context: Pick<RequestContext, 'sessionId' | 'encryptedWorkloadIdentityContext'>,
@@ -78,15 +81,18 @@ export async function resetWorkloadIdentityActivation(): Promise<void> {
 }
 
 async function startEndpoint(logger: ActivationLogger | undefined): Promise<void> {
+  const credentials = getSharedWorkloadIdentityCredentials()
+  if (logger) {
+    credentials.setLogger(logger)
+  }
   const preset = CONTAINER_CREDENTIALS_ENV_VARS.filter((name) => process.env[name])
   if (preset.length > 0) {
     // Container credentials configured by the application keep precedence
     logger?.debug(`env=<${preset.join(',')}> | container credentials already configured, skipping credentials endpoint`)
     return
   }
-  const credentials = getSharedWorkloadIdentityCredentials()
   // The endpoint is called over HTTP, outside any request scope: it serves the process-wide credentials
-  const candidate = new CredentialsEndpoint(() => credentials.getProcessCredentials())
+  const candidate = new CredentialsEndpoint(() => credentials.getProcessCredentials(), logger)
   try {
     const info = await candidate.start()
     endpoint = candidate
@@ -99,6 +105,13 @@ async function startEndpoint(logger: ActivationLogger | undefined): Promise<void
     await candidate.stop().catch(() => {})
     const reason = error instanceof Error ? error.message : String(error)
     logger?.warn(`reason=<${reason}> | failed to start workload identity credentials endpoint`)
+    throw new WorkloadIdentityCredentialsError(
+      'workload identity credentials endpoint could not be started',
+      'failed',
+      {
+        cause: error,
+      }
+    )
   }
 }
 

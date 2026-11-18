@@ -12,6 +12,13 @@
 import { getContext } from '../runtime/context.js'
 
 /**
+ * Logger for workload identity credentials warnings. Never given a context, credential or token.
+ */
+export interface WorkloadIdentityLogger {
+  warn(message: string): void
+}
+
+/**
  * Value of `AWS_EXECUTION_ENV` on AgentCore Runtime.
  */
 export const AGENTCORE_RUNTIME_EXECUTION_ENV = 'AWS_BedrockAgentCore_Runtime'

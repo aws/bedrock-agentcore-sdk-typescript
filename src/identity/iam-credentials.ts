@@ -10,7 +10,11 @@
  */
 
 import { fromInstanceMetadata, fromNodeProviderChain } from '@aws-sdk/credential-providers'
-import { IamCredentialsClient, WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
+import {
+  IamCredentialsClient,
+  WorkloadIdentityCredentialsError,
+  describeCredentialsError,
+} from './iam-credentials-client.js'
 import {
   getRequestWorkloadIdentityContext,
   getWorkloadIdentityContext,
@@ -18,7 +22,7 @@ import {
 } from './workload-identity-context.js'
 import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from '@aws-sdk/types'
 import type { IamCredentialsMode, IamWorkloadIdentityCredentials } from './iam-credentials-client.js'
-import type { WorkloadIdentityContext } from './workload-identity-context.js'
+import type { WorkloadIdentityContext, WorkloadIdentityLogger } from './workload-identity-context.js'
 
 /**
  * AWS SDK clients treat credentials as expired this long before their expiration.
@@ -46,6 +50,13 @@ const REFRESH_TOKEN_MARGIN_MS = 60 * 1000
  * After a failed refresh, still-valid credentials are served for this long before retrying.
  */
 const REFRESH_RETRY_DELAY_MS = 30 * 1000
+
+/**
+ * When the service does not support the operation, decoration is retried after this delay,
+ * doubled after each further unsupported response up to {@link UNSUPPORTED_MAX_BACKOFF_MS}.
+ */
+const UNSUPPORTED_INITIAL_BACKOFF_MS = 30 * 1000
+const UNSUPPORTED_MAX_BACKOFF_MS = 5 * 60 * 1000
 
 const DEFAULT_MAX_ATTEMPTS = 3
 const DEFAULT_BASE_RETRY_DELAY_MS = 100
@@ -83,6 +94,10 @@ export interface WorkloadIdentityCredentialsOptions {
    * Clock, in milliseconds since the epoch.
    */
   now?: () => number
+  /**
+   * Logger for warnings. Defaults to `console.warn`.
+   */
+  logger?: WorkloadIdentityLogger
 }
 
 interface DecoratedState {
@@ -100,8 +115,9 @@ interface DecoratedState {
  *   with a short expiry (outside AgentCore Runtime, the AWS SDK default chain is used).
  * - Once a context was received, only decorated credentials are returned; if they cannot be
  *   obtained, an error is thrown instead of falling back to base credentials.
- * - If the service does not support the operation, decoration stops for the process and
- *   base credentials are returned.
+ * - If the service does not support the operation, base credentials with a short expiry are
+ *   returned and decoration is retried after a backoff, growing up to a few minutes. A warning
+ *   is logged on each change.
  */
 export class WorkloadIdentityCredentials {
   private readonly _options: WorkloadIdentityCredentialsOptions
@@ -113,7 +129,9 @@ export class WorkloadIdentityCredentials {
   private _baseInflight: Promise<AwsCredentialIdentity> | undefined
   private _state: DecoratedState | undefined
   private _inflight: { sessionId: string; promise: Promise<AwsCredentialIdentity> } | undefined
-  private _unsupported = false
+  private _logger: WorkloadIdentityLogger | undefined
+  private _unsupportedCount = 0
+  private _unsupportedUntil = 0
 
   /**
    * Creates a new WorkloadIdentityCredentials instance. No network calls are made until
@@ -125,6 +143,16 @@ export class WorkloadIdentityCredentials {
     this._options = options
     this._now = options.now ?? Date.now
     this._client = options.client
+    this._logger = options.logger
+  }
+
+  /**
+   * Sets the logger for warnings, unless one was given in the options.
+   *
+   * @param logger - Logger to use
+   */
+  setLogger(logger: WorkloadIdentityLogger): void {
+    this._logger = this._options.logger ?? logger
   }
 
   /**
@@ -161,8 +189,8 @@ export class WorkloadIdentityCredentials {
     if (!context) {
       return isAgentCoreRuntime() ? this._getShortLivedBaseCredentials() : this._getFallbackProvider()()
     }
-    if (this._unsupported) {
-      return { ...(await this._getBaseCredentials()) }
+    if (this._now() < this._unsupportedUntil) {
+      return this._getShortLivedBaseCredentials()
     }
 
     const state = this._state
@@ -201,18 +229,51 @@ export class WorkloadIdentityCredentials {
       ) {
         const refreshed = await this._refresh(state)
         if (refreshed) {
-          return refreshed
+          return this._supported(refreshed)
         }
       }
-      return await this._issue(context)
+      return this._supported(await this._issue(context))
     } catch (error) {
       if (error instanceof WorkloadIdentityCredentialsError && error.kind === 'unsupportedOperation') {
-        // The operation is not available: keep serving base credentials, as without decoration
-        this._unsupported = true
-        this._state = undefined
-        return this._getBaseCredentials()
+        return this._unsupported(error)
       }
       throw error
+    }
+  }
+
+  /**
+   * The operation is not available: serve base credentials, as without decoration, and retry
+   * after a backoff that grows with each further unsupported response.
+   */
+  private async _unsupported(error: WorkloadIdentityCredentialsError): Promise<AwsCredentialIdentity> {
+    const backoff = Math.min(
+      UNSUPPORTED_MAX_BACKOFF_MS,
+      UNSUPPORTED_INITIAL_BACKOFF_MS * 2 ** Math.min(this._unsupportedCount, 30)
+    )
+    this._unsupportedCount++
+    this._unsupportedUntil = this._now() + backoff
+    this._state = undefined
+    this._warn(
+      `${describeCredentialsError(error)}, retry_in_ms=<${backoff}> | workload identity credentials operation ` +
+        'not supported, serving base credentials'
+    )
+    return this._getShortLivedBaseCredentials()
+  }
+
+  private _supported(credentials: AwsCredentialIdentity): AwsCredentialIdentity {
+    if (this._unsupportedCount > 0) {
+      this._unsupportedCount = 0
+      this._unsupportedUntil = 0
+      this._warn('workload identity credentials operation supported again, serving decorated credentials')
+    }
+    return credentials
+  }
+
+  private _warn(message: string): void {
+    if (this._logger) {
+      this._logger.warn(message)
+    } else {
+      console.warn(message)
     }
   }
 

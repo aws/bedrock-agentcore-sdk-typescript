@@ -18,6 +18,7 @@ import type { AwsCredentialIdentityProvider } from '@aws-sdk/types'
 export const GET_IAM_WORKLOAD_IDENTITY_CREDENTIALS_PATH = '/identities/GetIAMWorkloadIdentityCredentials'
 
 const SIGNING_SERVICE = 'bedrock-agentcore'
+const UNKNOWN_OPERATION_ERROR_TYPE = 'UnknownOperationException'
 const REQUEST_TIMEOUT_MS = 5000
 
 /**
@@ -58,8 +59,8 @@ export interface IamWorkloadIdentityCredentials {
  * - `invalidContext`: the request was rejected as invalid (HTTP 400); re-issue with a newer context
  * - `accessDenied`: the caller is not authorized (HTTP 403)
  * - `retryable`: throttling, server-side or network failure
- * - `unsupportedOperation`: the endpoint does not support the operation
- * - `failed`: any other failure
+ * - `unsupportedOperation`: the endpoint does not support the operation (`UnknownOperationException`)
+ * - `failed`: any other failure, including a redirect response, which is never followed
  */
 export type WorkloadIdentityCredentialsErrorKind =
   | 'invalidContext'
@@ -105,6 +106,20 @@ export class WorkloadIdentityCredentialsError extends Error {
     this.statusCode = details.statusCode
     this.errorType = details.errorType
   }
+}
+
+/**
+ * Describes a credentials failure for logs with its kind, status code and error type only. The
+ * message and cause are left out, so that no context, credential or token can reach the logs.
+ *
+ * @param error - Any error
+ * @returns Log fields in the `key=<value>` format
+ */
+export function describeCredentialsError(error: unknown): string {
+  if (error instanceof WorkloadIdentityCredentialsError) {
+    return `kind=<${error.kind}>, status_code=<${error.statusCode ?? ''}>, error_type=<${error.errorType ?? ''}>`
+  }
+  return `kind=<unknown>, error=<${error instanceof Error ? error.name : typeof error}>`
 }
 
 /**
@@ -191,9 +206,16 @@ export class IamCredentialsClient {
         method: 'POST',
         headers: Object.fromEntries(Object.entries(signed.headers).filter(([name]) => name.toLowerCase() !== 'host')),
         body,
+        // Never resend the signed request, including its session token, to a redirect target
+        redirect: 'error',
         signal: globalThis.AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       })
     } catch (error) {
+      if (isRedirectError(error)) {
+        throw new WorkloadIdentityCredentialsError('workload identity credentials request was redirected', 'failed', {
+          cause: error,
+        })
+      }
       throw new WorkloadIdentityCredentialsError('workload identity credentials request failed', 'retryable', {
         cause: error,
       })
@@ -251,7 +273,8 @@ export class IamCredentialsClient {
  * @returns The error category
  */
 export function classifyError(statusCode: number, errorType: string | undefined): WorkloadIdentityCredentialsErrorKind {
-  if (errorType && /UnknownOperation/i.test(errorType)) {
+  // Error types are unqualified by parseErrorType: match the exact type only
+  if (errorType === UNKNOWN_OPERATION_ERROR_TYPE) {
     return 'unsupportedOperation'
   }
   if (statusCode === 429 || statusCode >= 500 || (errorType && /Throttl|TooManyRequests/i.test(errorType))) {
@@ -264,6 +287,19 @@ export function classifyError(statusCode: number, errorType: string | undefined)
     return 'accessDenied'
   }
   return 'failed'
+}
+
+/**
+ * Returns whether a fetch rejection was caused by a redirect response, which `redirect: 'error'` refuses.
+ *
+ * Node.js fetch reports a refused redirect only through the message of the rejection cause
+ * (`unexpected redirect` today), with no error code, so the message is matched. If the wording
+ * changes, the redirect is still never followed: the failure is only classified as retryable,
+ * retried a bounded number of times, and then thrown.
+ */
+function isRedirectError(error: unknown): boolean {
+  const cause = error instanceof Error ? error.cause : undefined
+  return cause instanceof Error && /redirect/i.test(cause.message)
 }
 
 function parseErrorType(header: string | null, body: string): string | undefined {
