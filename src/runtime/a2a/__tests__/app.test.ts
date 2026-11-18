@@ -368,10 +368,10 @@ describe('serveA2A', () => {
 
       expect(response.status).toBe(200)
       expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
-        expect.objectContaining({ [ENCRYPTED_CONTEXT_HEADER]: 'encrypted-context' }),
-        'sess-wi',
+        expect.objectContaining({ sessionId: 'sess-wi', encryptedWorkloadIdentityContext: 'encrypted-context' }),
         logger
       )
+      expect(executor.observed!.encryptedWorkloadIdentityContext).toBe('encrypted-context')
       expect(executedBeforeCapture).toBe(false)
       expect(executor.executed).toBe(true)
     })
@@ -404,6 +404,7 @@ describe('serveA2A', () => {
       expect(headers['x-amzn-bedrock-agentcore-runtime-session-id']).toBe('sess-wi')
       expect(headers['content-type']).toBe('application/json')
       expect(Object.values(executor.observed!.headers)).not.toContain('encrypted-context')
+      expect([...executor.observedState!.values()]).not.toContain('encrypted-context')
     })
 
     it('matches the encrypted context header case-insensitively and keeps every other header', () => {

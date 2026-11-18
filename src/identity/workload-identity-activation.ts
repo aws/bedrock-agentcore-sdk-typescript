@@ -1,19 +1,22 @@
 /**
- * Activation of workload identity credentials from agent-bound request headers.
+ * Activation of workload identity credentials from agent-bound requests.
  *
- * Activation is driven by the request headers: nothing happens until a request carrying an
+ * Activation is driven by the request context: nothing happens until a request carrying an
  * encrypted workload identity context reaches the agent on AgentCore Runtime. The first such
  * request starts the local credentials endpoint; each new session triggers new decorated
  * credentials.
+ *
+ * The endpoint is not started earlier on purpose: before the first such request there is no
+ * context to obtain decorated credentials with, so it could only fail, which would break AWS
+ * calls made at startup and by agents that never receive a context, or serve base credentials,
+ * which would leave clients undecorated without notice. AWS SDK clients created at startup
+ * should use `fromWorkloadIdentity()`, which resolves on every call.
  */
 
 import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from './credentials-endpoint.js'
 import { getSharedWorkloadIdentityCredentials } from './iam-credentials.js'
-import {
-  ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER,
-  isAgentCoreRuntime,
-  recordWorkloadIdentityContext,
-} from './workload-identity-context.js'
+import { isAgentCoreRuntime, recordWorkloadIdentityContext } from './workload-identity-context.js'
+import type { RequestContext } from '../runtime/types.js'
 
 /**
  * Minimal logger used during activation.
@@ -34,21 +37,15 @@ let endpointStart: Promise<void> | undefined
  * Never throws: failures to start the credentials endpoint are logged and the exported
  * credential provider keeps working.
  *
- * @param headers - Raw request headers
- * @param sessionId - Session ID of the request
+ * @param context - Request context, as built by the runtime app
  * @param logger - Optional logger
  */
 export async function captureWorkloadIdentityContext(
-  headers: Record<string, string | string[] | undefined>,
-  sessionId: string,
+  context: Pick<RequestContext, 'sessionId' | 'encryptedWorkloadIdentityContext'>,
   logger?: ActivationLogger
 ): Promise<void> {
-  if (!isAgentCoreRuntime()) {
-    return
-  }
-  const raw = headers[ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER]
-  const encryptedContext = Array.isArray(raw) ? raw[0] : raw
-  if (!encryptedContext) {
+  const { encryptedWorkloadIdentityContext: encryptedContext, sessionId } = context
+  if (!isAgentCoreRuntime() || !encryptedContext) {
     return
   }
 
@@ -88,7 +85,8 @@ async function startEndpoint(logger: ActivationLogger | undefined): Promise<void
     return
   }
   const credentials = getSharedWorkloadIdentityCredentials()
-  const candidate = new CredentialsEndpoint(() => credentials.getCredentials())
+  // The endpoint is called over HTTP, outside any request scope: it serves the process-wide credentials
+  const candidate = new CredentialsEndpoint(() => credentials.getProcessCredentials())
   try {
     const info = await candidate.start()
     endpoint = candidate
@@ -106,7 +104,7 @@ async function startEndpoint(logger: ActivationLogger | undefined): Promise<void
 
 async function prefetchCredentials(): Promise<void> {
   try {
-    await getSharedWorkloadIdentityCredentials().getCredentials()
+    await getSharedWorkloadIdentityCredentials().getProcessCredentials()
   } catch {
     // Reported to the caller of the next credentials request
   }

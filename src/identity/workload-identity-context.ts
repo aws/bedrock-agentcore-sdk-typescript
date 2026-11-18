@@ -1,16 +1,15 @@
 /**
- * Process-level holder for the encrypted workload identity context that AgentCore Runtime
- * attaches to every agent-bound request.
+ * Workload identity context that AgentCore Runtime attaches to every agent-bound request.
+ *
+ * The runtime apps put it on the request context (`RequestContext.encryptedWorkloadIdentityContext`),
+ * read with `getContext()`. The latest one is also kept for the process, for credential requests
+ * made outside a request scope, such as those served by the local credentials endpoint.
  *
  * The value is opaque to the SDK: it is only ever forwarded to AgentCore Identity to obtain
  * workload identity credentials. It must never be logged.
  */
 
-/**
- * Header carrying the encrypted workload identity context (lowercase, as delivered by Node.js).
- */
-export const ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER =
-  'x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context'
+import { getContext } from '../runtime/context.js'
 
 /**
  * Value of `AWS_EXECUTION_ENV` on AgentCore Runtime.
@@ -18,7 +17,7 @@ export const ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER =
 export const AGENTCORE_RUNTIME_EXECUTION_ENV = 'AWS_BedrockAgentCore_Runtime'
 
 /**
- * Latest workload identity context received by this process.
+ * Workload identity context of a request.
  */
 export interface WorkloadIdentityContext {
   /**
@@ -63,6 +62,21 @@ export function recordWorkloadIdentityContext(encryptedContext: string, sessionI
  */
 export function getWorkloadIdentityContext(): WorkloadIdentityContext | undefined {
   return latestContext
+}
+
+/**
+ * Returns the workload identity context of the current request, read with `getContext()`.
+ *
+ * @returns The context of the current request, or undefined outside AgentCore Runtime, outside a
+ *          request scope, or when the request carries no workload identity context
+ */
+export function getRequestWorkloadIdentityContext(): WorkloadIdentityContext | undefined {
+  if (!isAgentCoreRuntime()) {
+    return undefined
+  }
+  const context = getContext()
+  const encryptedContext = context?.encryptedWorkloadIdentityContext
+  return context && encryptedContext ? { encryptedContext, sessionId: context.sessionId } : undefined
 }
 
 /**

@@ -20,7 +20,7 @@ import { agentCoreRuntimeUrl, buildAgentCard, withJsonRpcUrl } from './agent-car
 import { extractA2AContext } from './headers.js'
 import { getContext, runWithContext } from '../context.js'
 import { captureWorkloadIdentityContext } from '../../identity/workload-identity-activation.js'
-import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../../identity/workload-identity-context.js'
+import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../constants.js'
 import type { HealthStatus, RequestContext } from '../types.js'
 
 /**
@@ -108,6 +108,12 @@ export type BuildA2AAppOptions = Omit<ServeA2AOptions, 'host'>
  *
  * Builds the Express app via {@link buildA2AApp} and listens on the
  * resolved host and port (see {@link ServeA2AOptions} for the defaults).
+ *
+ * On AgentCore Runtime, AWS SDK clients using the default provider chain get execution-role
+ * credentials decorated with the workload identity once the first request carrying a workload
+ * identity context arrives. For clients created at startup, pass `fromWorkloadIdentity()` from
+ * `bedrock-agentcore/identity` as `credentials`, so that they do not keep credentials resolved
+ * before the first request.
  *
  * @param options - Executor plus optional card, port, host, ping handler, task store, and context builder
  * @returns The listening HTTP server
@@ -209,10 +215,7 @@ export function buildA2AApp(options: BuildA2AAppOptions): Express {
       return
     }
     const context: RequestContext = { ...extractA2AContext(req.headers), log: asFastifyLogger(logger) }
-    void captureWorkloadIdentityContext(req.headers, context.sessionId, logger).then(
-      () => runWithContext(context, next),
-      next
-    )
+    void captureWorkloadIdentityContext(context, logger).then(() => runWithContext(context, next), next)
   })
 
   app.use(

@@ -41,6 +41,19 @@ describe('extractA2AContext', () => {
     expect(context.headers['x-custom-multi']).toBe('a, b')
   })
 
+  it('reads the encrypted workload identity context into its own field, not the forwarded headers', () => {
+    const context = extractA2AContext({
+      'x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context': 'encrypted-context',
+    })
+
+    expect(context.encryptedWorkloadIdentityContext).toBe('encrypted-context')
+    expect(context.headers).toEqual({})
+  })
+
+  it('leaves the encrypted workload identity context undefined when absent', () => {
+    expect(extractA2AContext({}).encryptedWorkloadIdentityContext).toBeUndefined()
+  })
+
   it('reads the workload access token from the identity WAT header', () => {
     const context = extractA2AContext({ 'x-amz-bedrock-agentcore-identity-wat': 'wat-1' })
 

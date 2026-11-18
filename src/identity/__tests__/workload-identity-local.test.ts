@@ -19,10 +19,8 @@ import { BedrockAgentCoreApp } from '../../runtime/app.js'
 import { fromWorkloadIdentity } from '../index.js'
 import { resetWorkloadIdentityActivation } from '../workload-identity-activation.js'
 import { setSharedWorkloadIdentityCredentials } from '../iam-credentials.js'
-import {
-  resetWorkloadIdentityContext,
-  ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER,
-} from '../workload-identity-context.js'
+import { resetWorkloadIdentityContext } from '../workload-identity-context.js'
+import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../../runtime/constants.js'
 import { GET_IAM_WORKLOAD_IDENTITY_CREDENTIALS_PATH } from '../iam-credentials-client.js'
 
 const SESSION_HEADER = 'x-amzn-bedrock-agentcore-runtime-session-id'
@@ -240,6 +238,19 @@ describe('workload identity credentials (local)', () => {
     expect(fromProvider.accessKeyId).toBe('AKIDDECORATED1')
     expect(fromChain.accessKeyId).toBe('AKIDDECORATED1')
     expect(dataPlaneCalls).toHaveLength(1)
+  })
+
+  it('switches a startup client using fromWorkloadIdentity, unlike a startup default chain client', async () => {
+    const startupChain = fromNodeProviderChain()
+    const startupProvider = fromWorkloadIdentity()
+    expect((await startupChain()).accessKeyId).toBe('AKIDBASE')
+    expect((await startupProvider()).accessKeyId).toBe('AKIDBASE')
+
+    await invoke('session-a', 'encrypted-context-1')
+
+    // The default chain keeps the credentials it resolved at startup until they near expiry
+    expect((await startupChain()).accessKeyId).toBe('AKIDBASE')
+    expect((await startupProvider()).accessKeyId).toBe('AKIDDECORATED1')
   })
 
   it('re-decorates for a new session but not for new requests of the same session', async () => {

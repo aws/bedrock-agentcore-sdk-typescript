@@ -2,15 +2,20 @@
  * Process-wide execution-role credentials decorated with the agent's workload identity.
  *
  * On AgentCore Runtime, every agent-bound request carries an encrypted workload identity
- * context. The first time credentials are needed after such a request, the context is
- * exchanged for execution-role credentials decorated with the workload identity, signed with
- * the base execution-role credentials from the instance metadata service. The credentials are
- * then refreshed before they expire and re-issued for each new session.
+ * context, available on the request context (`getContext()`). The first time credentials are
+ * needed after such a request, the context is exchanged for execution-role credentials
+ * decorated with the workload identity, signed with the base execution-role credentials from
+ * the instance metadata service. The credentials are then refreshed before they expire and
+ * re-issued for each new session.
  */
 
 import { fromInstanceMetadata, fromNodeProviderChain } from '@aws-sdk/credential-providers'
 import { IamCredentialsClient, WorkloadIdentityCredentialsError } from './iam-credentials-client.js'
-import { getWorkloadIdentityContext, isAgentCoreRuntime } from './workload-identity-context.js'
+import {
+  getRequestWorkloadIdentityContext,
+  getWorkloadIdentityContext,
+  isAgentCoreRuntime,
+} from './workload-identity-context.js'
 import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from '@aws-sdk/types'
 import type { IamCredentialsMode, IamWorkloadIdentityCredentials } from './iam-credentials-client.js'
 import type { WorkloadIdentityContext } from './workload-identity-context.js'
@@ -123,14 +128,36 @@ export class WorkloadIdentityCredentials {
   }
 
   /**
-   * Returns the credentials to use for the process right now.
+   * Returns the credentials to use right now.
+   *
+   * Inside a request scope, the workload identity context of the current request, read with
+   * `getContext()`, is used. Elsewhere, the latest context received by the process is used.
    *
    * @returns A copy of the current credentials
    * @throws WorkloadIdentityCredentialsError when a workload identity context was received but
    *         decorated credentials cannot be obtained
    */
   async getCredentials(): Promise<AwsCredentialIdentity> {
-    const context = getWorkloadIdentityContext()
+    return this._getCredentials(() => getRequestWorkloadIdentityContext() ?? getWorkloadIdentityContext())
+  }
+
+  /**
+   * Returns the credentials for the latest workload identity context received by the process,
+   * ignoring the current request scope. Used where no request scope applies, such as the local
+   * credentials endpoint.
+   *
+   * @returns A copy of the current credentials
+   * @throws WorkloadIdentityCredentialsError when a workload identity context was received but
+   *         decorated credentials cannot be obtained
+   */
+  async getProcessCredentials(): Promise<AwsCredentialIdentity> {
+    return this._getCredentials(getWorkloadIdentityContext)
+  }
+
+  private async _getCredentials(
+    resolveContext: () => WorkloadIdentityContext | undefined
+  ): Promise<AwsCredentialIdentity> {
+    const context = resolveContext()
     if (!context) {
       return isAgentCoreRuntime() ? this._getShortLivedBaseCredentials() : this._getFallbackProvider()()
     }
@@ -147,7 +174,7 @@ export class WorkloadIdentityCredentials {
     if (inflight && inflight.sessionId !== context.sessionId) {
       // Credentials being obtained for another session are never returned for this one
       await inflight.promise.catch(() => undefined)
-      return this.getCredentials()
+      return this._getCredentials(resolveContext)
     }
     if (!inflight) {
       inflight = { sessionId: context.sessionId, promise: this._runDecoration(context) }
@@ -341,9 +368,16 @@ export function setSharedWorkloadIdentityCredentials(credentials: WorkloadIdenti
  * Creates a credential provider that returns the execution-role credentials decorated with
  * the agent's workload identity, shared by the whole process.
  *
- * Pass it as `credentials` to any AWS SDK client. Before the first request carrying a workload
+ * Pass it as `credentials` to any AWS SDK client. Inside a request handler, it uses the workload
+ * identity context of the current request. Before the first request carrying a workload
  * identity context, it returns base credentials with a short expiry so that clients ask again
  * promptly. Outside AgentCore Runtime, it returns the AWS SDK default provider chain credentials.
+ *
+ * Use it for AWS SDK clients created at startup, before the first request. Clients that use the
+ * default provider chain resolve credentials on their first call and keep them until they near
+ * expiry, so a client that resolved before the first request keeps undecorated credentials until
+ * then. This provider resolves on every call, so such clients switch to decorated credentials as
+ * soon as the first request arrives.
  *
  * @returns An AWS SDK credential provider
  *
@@ -352,6 +386,7 @@ export function setSharedWorkloadIdentityCredentials(credentials: WorkloadIdenti
  * import { S3Client } from '@aws-sdk/client-s3'
  * import { fromWorkloadIdentity } from 'bedrock-agentcore/identity'
  *
+ * // Created at startup: resolves decorated credentials once requests arrive
  * const s3 = new S3Client({ credentials: fromWorkloadIdentity() })
  * ```
  */

@@ -15,6 +15,8 @@ import {
   recordWorkloadIdentityContext,
   resetWorkloadIdentityContext,
 } from '../workload-identity-context.js'
+import { runWithContext } from '../../runtime/context.js'
+import type { RequestContext } from '../../runtime/types.js'
 
 const HOUR = 60 * 60 * 1000
 const MINUTE = 60 * 1000
@@ -34,6 +36,16 @@ function decorated(id: string, now: number, lifetimeMs = HOUR, refreshLifetimeMs
     refreshToken: `refresh-${id}`,
     refreshTokenExpiration: new Date(now + refreshLifetimeMs),
   } satisfies IamWorkloadIdentityCredentials
+}
+
+function inRequest<T>(encryptedWorkloadIdentityContext: string | undefined, sessionId: string, fn: () => T): T {
+  const context: RequestContext = {
+    sessionId,
+    headers: {},
+    encryptedWorkloadIdentityContext,
+    log: {} as RequestContext['log'],
+  }
+  return runWithContext(context, fn)
 }
 
 function error(kind: WorkloadIdentityCredentialsError['kind'], statusCode?: number) {
@@ -533,6 +545,83 @@ describe('WorkloadIdentityCredentials', () => {
       await expect(credentials.getCredentials()).rejects.toMatchObject({ kind: 'accessDenied' })
     })
   })
+
+  describe('request context', () => {
+    it('uses the workload identity context of the current request', async () => {
+      client.getIamWorkloadIdentityCredentials.mockResolvedValueOnce(decorated('1', now))
+
+      const credentials = await inRequest('context-1', 'session-a', () => create().getCredentials())
+
+      expect(credentials.accessKeyId).toBe('AKID-1')
+      expect(modes()).toEqual([{ issue: { encryptedContext: 'context-1' } }])
+    })
+
+    it('prefers the current request over the latest context of the process', async () => {
+      recordWorkloadIdentityContext('context-2', 'session-b')
+      client.getIamWorkloadIdentityCredentials.mockResolvedValueOnce(decorated('1', now))
+
+      const credentials = await inRequest('context-1', 'session-a', () => create().getCredentials())
+
+      expect(credentials.accessKeyId).toBe('AKID-1')
+      expect(modes()).toEqual([{ issue: { encryptedContext: 'context-1' } }])
+    })
+
+    it('issues once per session across requests', async () => {
+      client.getIamWorkloadIdentityCredentials.mockResolvedValueOnce(decorated('1', now))
+      const credentials = create()
+
+      await inRequest('context-1', 'session-a', () => credentials.getCredentials())
+      const second = await inRequest('context-2', 'session-a', () => credentials.getCredentials())
+
+      expect(second.accessKeyId).toBe('AKID-1')
+      expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledTimes(1)
+    })
+
+    it('uses the latest context of the process when the request carries none', async () => {
+      recordWorkloadIdentityContext('context-1', 'session-a')
+      client.getIamWorkloadIdentityCredentials.mockResolvedValueOnce(decorated('1', now))
+
+      const credentials = await inRequest(undefined, 'session-a', () => create().getCredentials())
+
+      expect(credentials.accessKeyId).toBe('AKID-1')
+      expect(modes()).toEqual([{ issue: { encryptedContext: 'context-1' } }])
+    })
+
+    it('fails closed when the current request cannot be decorated', async () => {
+      client.getIamWorkloadIdentityCredentials.mockRejectedValueOnce(error('accessDenied', 403))
+
+      await expect(inRequest('context-1', 'session-a', () => create().getCredentials())).rejects.toMatchObject({
+        kind: 'accessDenied',
+      })
+      expect(baseProvider).not.toHaveBeenCalled()
+    })
+
+    it('ignores the request context outside AgentCore Runtime', async () => {
+      delete process.env.AWS_EXECUTION_ENV
+
+      const credentials = await inRequest('context-1', 'session-a', () => create().getCredentials())
+
+      expect(credentials.accessKeyId).toBe('AKID-chain')
+      expect(client.getIamWorkloadIdentityCredentials).not.toHaveBeenCalled()
+    })
+
+    it('ignores the request context for process credentials', async () => {
+      recordWorkloadIdentityContext('context-2', 'session-b')
+      client.getIamWorkloadIdentityCredentials.mockResolvedValueOnce(decorated('2', now))
+
+      const credentials = await inRequest('context-1', 'session-a', () => create().getProcessCredentials())
+
+      expect(credentials.accessKeyId).toBe('AKID-2')
+      expect(modes()).toEqual([{ issue: { encryptedContext: 'context-2' } }])
+    })
+
+    it('returns short-lived base credentials for process credentials before any context', async () => {
+      const credentials = await create().getProcessCredentials()
+
+      expect(credentials.accessKeyId).toBe('AKID-base')
+      expect(credentials.expiration).toEqual(new Date(START + 4 * MINUTE))
+    })
+  })
 })
 
 describe('fromWorkloadIdentity', () => {
@@ -579,6 +668,17 @@ describe('fromWorkloadIdentity', () => {
 
     expect(credentials.accessKeyId).toBe('AKID-base')
     expect(credentials.expiration!.getTime() - Date.now()).toBeLessThanOrEqual(4 * MINUTE)
+  })
+
+  it('reads the workload identity context of the current request', async () => {
+    const client = { getIamWorkloadIdentityCredentials: vi.fn<ClientCall>(async () => decorated('1', Date.now())) }
+    setSharedWorkloadIdentityCredentials(new WorkloadIdentityCredentials({ client }))
+    const provider = fromWorkloadIdentity()
+
+    const credentials = await inRequest('context-1', 'session-a', () => provider())
+
+    expect(credentials.accessKeyId).toBe('AKID-1')
+    expect(client.getIamWorkloadIdentityCredentials).toHaveBeenCalledWith({ issue: { encryptedContext: 'context-1' } })
   })
 
   it('is marked memoized so AWS SDK clients do not cache on top of it', () => {

@@ -1,11 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import {
   AGENTCORE_RUNTIME_EXECUTION_ENV,
+  getRequestWorkloadIdentityContext,
   getWorkloadIdentityContext,
   isAgentCoreRuntime,
   recordWorkloadIdentityContext,
   resetWorkloadIdentityContext,
 } from '../workload-identity-context.js'
+import { runWithContext } from '../../runtime/context.js'
+import type { RequestContext } from '../../runtime/types.js'
+
+function requestContext(encryptedWorkloadIdentityContext: string | undefined): RequestContext {
+  return { sessionId: 'session-a', headers: {}, encryptedWorkloadIdentityContext, log: {} as RequestContext['log'] }
+}
 
 describe('workload identity context', () => {
   let originalEnv: string | undefined
@@ -50,5 +57,38 @@ describe('workload identity context', () => {
 
     process.env.AWS_EXECUTION_ENV = AGENTCORE_RUNTIME_EXECUTION_ENV
     expect(isAgentCoreRuntime()).toBe(true)
+  })
+
+  describe('request context', () => {
+    beforeEach(() => {
+      process.env.AWS_EXECUTION_ENV = AGENTCORE_RUNTIME_EXECUTION_ENV
+    })
+
+    it('reads the context and session ID of the current request', () => {
+      const context = runWithContext(requestContext('context-1'), getRequestWorkloadIdentityContext)
+
+      expect(context).toEqual({ encryptedContext: 'context-1', sessionId: 'session-a' })
+    })
+
+    it('is undefined outside a request scope', () => {
+      expect(getRequestWorkloadIdentityContext()).toBeUndefined()
+    })
+
+    it('is undefined when the request carries no context', () => {
+      expect(runWithContext(requestContext(undefined), getRequestWorkloadIdentityContext)).toBeUndefined()
+      expect(runWithContext(requestContext(''), getRequestWorkloadIdentityContext)).toBeUndefined()
+    })
+
+    it('is undefined outside AgentCore Runtime', () => {
+      delete process.env.AWS_EXECUTION_ENV
+
+      expect(runWithContext(requestContext('context-1'), getRequestWorkloadIdentityContext)).toBeUndefined()
+    })
+
+    it('does not record the context for the process', () => {
+      runWithContext(requestContext('context-1'), getRequestWorkloadIdentityContext)
+
+      expect(getWorkloadIdentityContext()).toBeUndefined()
+    })
   })
 })

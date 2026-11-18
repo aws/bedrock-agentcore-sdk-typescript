@@ -27,7 +27,7 @@ import type {
   HealthStatus,
 } from './types.js'
 import { runWithContext } from './context.js'
-import { IDENTITY_WAT_HEADER } from './constants.js'
+import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER, IDENTITY_WAT_HEADER } from './constants.js'
 import { captureWorkloadIdentityContext } from '../identity/workload-identity-activation.js'
 import { assertNoRouteConflict, validateHookConfig } from './hooks.js'
 import type { HookRoute, RouteId } from './hooks.js'
@@ -50,6 +50,12 @@ interface MainRoute extends RouteId {
  * This class provides an HTTP server that implements the AgentCore Runtime protocol
  * with health check and invocation endpoints. The server runs on port 8080 and
  * handles both JSON responses and Server-Sent Events (SSE) streaming.
+ *
+ * On AgentCore Runtime, AWS SDK clients using the default provider chain get execution-role
+ * credentials decorated with the workload identity once the first request carrying a workload
+ * identity context arrives. For clients created at startup, pass `fromWorkloadIdentity()` from
+ * `bedrock-agentcore/identity` as `credentials`, so that they do not keep credentials resolved
+ * before the first request.
  *
  * @example
  * ```typescript
@@ -450,7 +456,7 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
         return
       }
 
-      await captureWorkloadIdentityContext(request.headers, context.sessionId, request.log)
+      await captureWorkloadIdentityContext(context, request.log)
 
       // Validate request body with schema if provided
       let handlerRequest: z.infer<TSchema>
@@ -646,7 +652,7 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
 
       request.log.info({ sessionId: context.sessionId }, 'WebSocket connection established')
 
-      await captureWorkloadIdentityContext(request.headers, context.sessionId, request.log)
+      await captureWorkloadIdentityContext(context, request.log)
 
       // Call the user's WebSocket handler with context (guaranteed to exist since route is conditionally registered)
       await runWithContext(context, async () => {
@@ -709,10 +715,16 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
       | string
       | undefined
 
+    // Extract the encrypted workload identity context (if present)
+    const encryptedWorkloadIdentityContext = request.headers[ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER] as
+      | string
+      | undefined
+
     return {
       sessionId,
       headers: filteredHeaders,
       workloadAccessToken,
+      encryptedWorkloadIdentityContext,
       requestId,
       oauth2CallbackUrl,
       log: request.log,
