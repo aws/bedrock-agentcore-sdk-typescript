@@ -1,16 +1,15 @@
 /**
- * Activation of workload identity credentials from agent-bound requests.
+ * Activation of workload identity credentials for agents on AgentCore Runtime.
  *
- * Activation is driven by the request context: nothing happens until a request carrying an
- * encrypted workload identity context reaches the agent on AgentCore Runtime. The first such
- * request starts the local credentials endpoint; each new session triggers new decorated
- * credentials.
+ * The runtime apps start the local credentials endpoint when they start, so that AWS SDK clients
+ * using their default provider chain, including clients created at startup, resolve their
+ * credentials through it. Until a request carries an encrypted workload identity context, the
+ * endpoint serves base credentials with a short expiry, so those clients come back and switch to
+ * decorated credentials once the first such request arrives. Each new session then triggers new
+ * decorated credentials.
  *
- * The endpoint is not started earlier on purpose: before the first such request there is no
- * context to obtain decorated credentials with, so it could only fail, which would break AWS
- * calls made at startup and by agents that never receive a context, or serve base credentials,
- * which would leave clients undecorated without notice. AWS SDK clients created at startup
- * should use `fromWorkloadIdentity()`, which resolves on every call.
+ * If the endpoint cannot start at startup, the app keeps starting and the first request carrying
+ * a workload identity context retries; that request fails if the endpoint still cannot start.
  */
 
 import { CONTAINER_CREDENTIALS_ENV_VARS, CredentialsEndpoint } from './credentials-endpoint.js'
@@ -30,6 +29,7 @@ export interface ActivationLogger {
 
 let endpoint: CredentialsEndpoint | undefined
 let endpointStart: Promise<void> | undefined
+let startupAttempt: Promise<void> | undefined
 
 /**
  * Records the workload identity context of an agent-bound request and activates workload
@@ -66,6 +66,31 @@ export async function captureWorkloadIdentityContext(
 }
 
 /**
+ * Starts the local credentials endpoint when an app starts, before any request.
+ *
+ * No-op outside AgentCore Runtime, when container credentials are already configured, or when
+ * the endpoint is already started. Attempted once per process: entry points may call it more
+ * than once. Never throws: no workload identity context exists yet, so a failure is logged and
+ * the first request carrying a context retries the start.
+ *
+ * @param logger - Optional logger, also used for later workload identity credentials warnings
+ */
+export async function startWorkloadIdentityCredentialsEndpoint(logger?: ActivationLogger): Promise<void> {
+  if (!isAgentCoreRuntime()) {
+    return
+  }
+  startupAttempt ??= (async (): Promise<void> => {
+    endpointStart ??= startEndpoint(logger)
+    try {
+      await endpointStart
+    } catch {
+      // Logged by startEndpoint; retried by the first request carrying a workload identity context
+    }
+  })()
+  await startupAttempt
+}
+
+/**
  * Stops the credentials endpoint, if running, and restores the container credentials
  * environment variables it set.
  *
@@ -75,6 +100,7 @@ export async function resetWorkloadIdentityActivation(): Promise<void> {
   const running = endpoint
   endpoint = undefined
   endpointStart = undefined
+  startupAttempt = undefined
   if (running) {
     await running.stop()
     delete process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI

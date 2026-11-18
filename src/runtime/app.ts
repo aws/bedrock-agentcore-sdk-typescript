@@ -32,7 +32,10 @@ import {
   attachEncryptedWorkloadIdentityContext,
   readEncryptedWorkloadIdentityContext,
 } from './workload-identity-store.js'
-import { captureWorkloadIdentityContext } from '../identity/workload-identity-activation.js'
+import {
+  captureWorkloadIdentityContext,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../identity/workload-identity-activation.js'
 import { assertNoRouteConflict, validateHookConfig } from './hooks.js'
 import type { HookRoute, RouteId } from './hooks.js'
 import { warmupHookRoute } from './warmup.js'
@@ -55,11 +58,12 @@ interface MainRoute extends RouteId {
  * with health check and invocation endpoints. The server runs on port 8080 and
  * handles both JSON responses and Server-Sent Events (SSE) streaming.
  *
- * On AgentCore Runtime, AWS SDK clients using the default provider chain get execution-role
- * credentials decorated with the workload identity once the first request carrying a workload
- * identity context arrives. For clients created at startup, pass `fromWorkloadIdentity()` from
- * `bedrock-agentcore/identity` as `credentials`, so that they do not keep credentials resolved
- * before the first request.
+ * On AgentCore Runtime, the app starts a local credentials endpoint when it starts, so that AWS
+ * SDK clients using the default provider chain, including clients created at startup, get
+ * execution-role credentials decorated with the workload identity once the first request
+ * carrying a workload identity context arrives. Until then they get base credentials with a
+ * short expiry. A client may make one more call with base credentials right after the switch,
+ * while the AWS SDK refreshes its cached credentials in the background.
  *
  * @example
  * ```typescript
@@ -139,6 +143,9 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
 
     // Wait for Fastify to be ready (all plugins registered), setup routes, and start the server
     Promise.resolve(this._registerPlugins())
+      // On AgentCore Runtime, point the default credential chain at the local credentials endpoint
+      // before serving, so clients created at startup also switch to decorated credentials
+      .then(() => startWorkloadIdentityCredentialsEndpoint(this._app.log))
       .then(async () => {
         this._setupContentTypeParsers()
         this._setupMainRoutes(PORT)

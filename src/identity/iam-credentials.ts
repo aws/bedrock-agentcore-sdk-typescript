@@ -444,11 +444,12 @@ export function setSharedWorkloadIdentityCredentials(credentials: WorkloadIdenti
  * identity context, it returns base credentials with a short expiry so that clients ask again
  * promptly. Outside AgentCore Runtime, it returns the AWS SDK default provider chain credentials.
  *
- * Use it for AWS SDK clients created at startup, before the first request. Clients that use the
- * default provider chain resolve credentials on their first call and keep them until they near
- * expiry, so a client that resolved before the first request keeps undecorated credentials until
- * then. This provider resolves on every call, so such clients switch to decorated credentials as
- * soon as the first request arrives.
+ * With `BedrockAgentCoreApp`, `serveA2A` or `buildA2AApp`, clients using the default provider
+ * chain already switch to decorated credentials, including clients created at startup, within
+ * one call of the switch. Use this provider with a custom server that does not use these entry
+ * points, or to switch on the very next call: it resolves on every call. Without one of these
+ * entry points, a default chain client that resolved before the first request keeps undecorated
+ * credentials until they near expiry.
  *
  * @returns An AWS SDK credential provider
  *
@@ -457,7 +458,7 @@ export function setSharedWorkloadIdentityCredentials(credentials: WorkloadIdenti
  * import { S3Client } from '@aws-sdk/client-s3'
  * import { fromWorkloadIdentity } from 'bedrock-agentcore/identity'
  *
- * // Created at startup: resolves decorated credentials once requests arrive
+ * // Resolves decorated credentials on every call, with or without the runtime apps
  * const s3 = new S3Client({ credentials: fromWorkloadIdentity() })
  * ```
  */

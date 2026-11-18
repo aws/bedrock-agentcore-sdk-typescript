@@ -5,7 +5,10 @@ import type { InvocationHandler, WebSocketHandler } from '../types.js'
 import { BedrockAgentCoreApp } from '../app.js'
 import { getContext } from '../context.js'
 import { getEncryptedWorkloadIdentityContext } from '../workload-identity-store.js'
-import { captureWorkloadIdentityContext } from '../../identity/workload-identity-activation.js'
+import {
+  captureWorkloadIdentityContext,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../../identity/workload-identity-activation.js'
 
 // Mock fastify module
 vi.mock('fastify', () => {
@@ -42,6 +45,7 @@ vi.mock('@fastify/websocket', () => {
 // Mock workload identity activation
 vi.mock('../../identity/workload-identity-activation.js', () => ({
   captureWorkloadIdentityContext: vi.fn(async () => {}),
+  startWorkloadIdentityCredentialsEndpoint: vi.fn(async () => {}),
 }))
 
 function expectHidden(context: object, value: string): void {
@@ -206,6 +210,23 @@ describe('BedrockAgentCoreApp', () => {
       await vi.waitFor(() => {
         expect(mockApp.listen).toHaveBeenCalledWith({ port: 8080, host: '127.0.0.1' })
       })
+    })
+
+    it('starts the workload identity credentials endpoint before listening', async () => {
+      const calls: string[] = []
+      vi.mocked(startWorkloadIdentityCredentialsEndpoint).mockImplementationOnce(async () => {
+        calls.push('endpoint')
+      })
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: vi.fn() } })
+      const mockApp = app['_app'] as any
+      mockApp.listen.mockImplementationOnce(async () => {
+        calls.push('listen')
+      })
+
+      app.run()
+
+      await vi.waitFor(() => expect(calls).toEqual(['endpoint', 'listen']))
+      expect(startWorkloadIdentityCredentialsEndpoint).toHaveBeenCalledWith(mockApp.log)
     })
 
     it('accepts both port and host options', async () => {

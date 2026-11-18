@@ -19,7 +19,10 @@ import type { FastifyBaseLogger } from 'fastify'
 import { agentCoreRuntimeUrl, buildAgentCard, withJsonRpcUrl } from './agent-card.js'
 import { extractA2AContext } from './headers.js'
 import { getContext, runWithContext } from '../context.js'
-import { captureWorkloadIdentityContext } from '../../identity/workload-identity-activation.js'
+import {
+  captureWorkloadIdentityContext,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../../identity/workload-identity-activation.js'
 import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../constants.js'
 import {
   attachEncryptedWorkloadIdentityContext,
@@ -113,11 +116,12 @@ export type BuildA2AAppOptions = Omit<ServeA2AOptions, 'host'>
  * Builds the Express app via {@link buildA2AApp} and listens on the
  * resolved host and port (see {@link ServeA2AOptions} for the defaults).
  *
- * On AgentCore Runtime, AWS SDK clients using the default provider chain get execution-role
- * credentials decorated with the workload identity once the first request carrying a workload
- * identity context arrives. For clients created at startup, pass `fromWorkloadIdentity()` from
- * `bedrock-agentcore/identity` as `credentials`, so that they do not keep credentials resolved
- * before the first request.
+ * On AgentCore Runtime, the server starts a local credentials endpoint before it listens, so that AWS
+ * SDK clients using the default provider chain, including clients created at startup, get
+ * execution-role credentials decorated with the workload identity once the first request
+ * carrying a workload identity context arrives. Until then they get base credentials with a
+ * short expiry. A client may make one more call with base credentials right after the switch,
+ * while the AWS SDK refreshes its cached credentials in the background.
  *
  * @param options - Executor plus optional card, port, host, ping handler, task store, and context builder
  * @returns The listening HTTP server
@@ -144,6 +148,9 @@ export async function serveA2A(options: ServeA2AOptions): Promise<Server> {
   const host = options.host ?? (inContainer ? '0.0.0.0' : '127.0.0.1')
   const agentCard = resolveAgentCard(options.agentCard, port)
 
+  // On AgentCore Runtime, point the default credential chain at the local credentials endpoint
+  // before serving, so clients created at startup also switch to decorated credentials
+  await startWorkloadIdentityCredentialsEndpoint(logger)
   const app = buildA2AApp({ ...options, agentCard, port })
 
   return new Promise((resolve, reject) => {
@@ -168,12 +175,18 @@ export async function serveA2A(options: ServeA2AOptions): Promise<Server> {
  * Use this directly for embedding in an existing server or for socket-less
  * testing; use {@link serveA2A} to also listen.
  *
+ * On AgentCore Runtime, building the app also starts the local credentials
+ * endpoint in the background, as {@link serveA2A} does before listening.
+ *
  * @param options - Executor plus optional card, port, ping handler, task store, and context builder
  * @returns An Express application serving the A2A contract
  */
 export function buildA2AApp(options: BuildA2AAppOptions): Express {
   const agentCard = resolveAgentCard(options.agentCard, resolvePort(options.port))
   const logger = options.logger ?? consoleLogger()
+  // Embedding apps listen themselves: start the local credentials endpoint here (no-op outside
+  // AgentCore Runtime, attempted once per process, never throws)
+  void startWorkloadIdentityCredentialsEndpoint(logger)
 
   const requestHandler = new DefaultRequestHandler(
     agentCard,

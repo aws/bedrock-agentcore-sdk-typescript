@@ -17,7 +17,11 @@ import type { AddressInfo } from 'net'
 import type { AwsCredentialIdentity } from '@aws-sdk/types'
 import { BedrockAgentCoreApp } from '../../runtime/app.js'
 import { fromWorkloadIdentity } from '../index.js'
-import { resetWorkloadIdentityActivation } from '../workload-identity-activation.js'
+import {
+  resetWorkloadIdentityActivation,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../workload-identity-activation.js'
+import { BedrockAgentCoreClient } from '@aws-sdk/client-bedrock-agentcore'
 import { setSharedWorkloadIdentityCredentials } from '../iam-credentials.js'
 import { resetWorkloadIdentityContext } from '../workload-identity-context.js'
 import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../../runtime/constants.js'
@@ -247,7 +251,25 @@ describe('workload identity credentials (local)', () => {
     expect(dataPlaneCalls).toHaveLength(1)
   })
 
-  it('switches a startup client using fromWorkloadIdentity, unlike a startup default chain client', async () => {
+  it('switches a startup default chain client within one call when the endpoint starts with the app', async () => {
+    await startWorkloadIdentityCredentialsEndpoint()
+    const client = new BedrockAgentCoreClient({ region: 'us-west-2' })
+
+    const atStartup = await client.config.credentials()
+    expect(atStartup.accessKeyId).toBe('AKIDBASE')
+    expect(atStartup.expiration!.getTime() - Date.now()).toBeLessThanOrEqual(4 * 60 * 1000)
+
+    await invoke('session-a', 'encrypted-context-1')
+
+    // The first call may still use the cached base credentials while the SDK refreshes them
+    const first = await client.config.credentials()
+    expect(['AKIDBASE', 'AKIDDECORATED1']).toContain(first.accessKeyId)
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 50))
+    const second = await client.config.credentials()
+    expect(second.accessKeyId).toBe('AKIDDECORATED1')
+  })
+
+  it('switches a startup client using fromWorkloadIdentity on a custom server, unlike a default chain client', async () => {
     const startupChain = fromNodeProviderChain()
     const startupProvider = fromWorkloadIdentity()
     expect((await startupChain()).accessKeyId).toBe('AKIDBASE')

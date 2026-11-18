@@ -10,11 +10,15 @@ import type { A2ALogger } from '../app.js'
 import { buildAgentCard } from '../agent-card.js'
 import { getContext, runWithContext } from '../../context.js'
 import type { RequestContext as BedrockRequestContext } from '../../types.js'
-import { captureWorkloadIdentityContext } from '../../../identity/workload-identity-activation.js'
+import {
+  captureWorkloadIdentityContext,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../../../identity/workload-identity-activation.js'
 import { getEncryptedWorkloadIdentityContext } from '../../workload-identity-store.js'
 
 vi.mock('../../../identity/workload-identity-activation.js', () => ({
   captureWorkloadIdentityContext: vi.fn(async () => {}),
+  startWorkloadIdentityCredentialsEndpoint: vi.fn(async () => {}),
 }))
 
 vi.mock('../../context.js', async (importOriginal) => {
@@ -421,6 +425,37 @@ describe('serveA2A', () => {
       } finally {
         process.off('unhandledRejection', unhandled)
       }
+    })
+
+    it('starts the workload identity credentials endpoint before listening', async () => {
+      let listeningWhenStarted: boolean | undefined
+      const logger: A2ALogger = {
+        fatal: vi.fn(),
+        error: vi.fn(),
+        warn: vi.fn(),
+        info: vi.fn(),
+        debug: vi.fn(),
+        trace: vi.fn(),
+        child: () => logger,
+      }
+      vi.mocked(startWorkloadIdentityCredentialsEndpoint).mockImplementationOnce(async () => {
+        listeningWhenStarted = vi
+          .mocked(logger.info)
+          .mock.calls.some(([message]) => String(message).includes('a2a server listening'))
+      })
+
+      await serve({ logger })
+
+      expect(startWorkloadIdentityCredentialsEndpoint).toHaveBeenCalledWith(logger)
+      expect(listeningWhenStarted).toBe(false)
+    })
+
+    it('starts the workload identity credentials endpoint when building the app', () => {
+      vi.mocked(startWorkloadIdentityCredentialsEndpoint).mockClear()
+
+      buildA2AApp({ executor: new RecordingExecutor() })
+
+      expect(startWorkloadIdentityCredentialsEndpoint).toHaveBeenCalledTimes(1)
     })
 
     it('does not capture non-POST requests', async () => {
