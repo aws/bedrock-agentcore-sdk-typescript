@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-01
+
+### Other Changes
+
+- feat(identity): provide execution role credentials decorated with the workload identity (#338) (7d06acd)
+- ci(release): use a conventional title for release PRs (#336) (26625c9)
+- fix(runtime): bind hook ports to the serving host (#335) (9621484)
+
 ## [0.5.0] - 2026-11-25
 
 ### Other Changes
