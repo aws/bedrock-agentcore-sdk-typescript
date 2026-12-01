@@ -3,6 +3,12 @@ import { Readable } from 'stream'
 import { z } from 'zod'
 import type { InvocationHandler, WebSocketHandler } from '../types.js'
 import { BedrockAgentCoreApp } from '../app.js'
+import { getContext } from '../context.js'
+import { getEncryptedWorkloadIdentityContext } from '../workload-identity-store.js'
+import {
+  captureWorkloadIdentityContext,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../../identity/workload-identity-activation.js'
 
 // Mock fastify module
 vi.mock('fastify', () => {
@@ -35,6 +41,21 @@ vi.mock('@fastify/sse', () => {
 vi.mock('@fastify/websocket', () => {
   return vi.fn()
 })
+
+// Mock workload identity activation
+vi.mock('../../identity/workload-identity-activation.js', () => ({
+  captureWorkloadIdentityContext: vi.fn(async () => {}),
+  startWorkloadIdentityCredentialsEndpoint: vi.fn(async () => {}),
+}))
+
+function expectHidden(context: object, value: string): void {
+  // Customers must not see the encrypted workload identity context on the context they receive
+  expect(Reflect.ownKeys(context)).not.toContain('encryptedWorkloadIdentityContext')
+  expect(JSON.stringify(context)).not.toContain(value)
+  expect(Object.values(context).flatMap((v) => (v && typeof v === 'object' ? Object.values(v) : [v]))).not.toContain(
+    value
+  )
+}
 
 describe('BedrockAgentCoreApp', () => {
   let Fastify: any
@@ -189,6 +210,23 @@ describe('BedrockAgentCoreApp', () => {
       await vi.waitFor(() => {
         expect(mockApp.listen).toHaveBeenCalledWith({ port: 8080, host: '127.0.0.1' })
       })
+    })
+
+    it('starts the workload identity credentials endpoint before listening', async () => {
+      const calls: string[] = []
+      vi.mocked(startWorkloadIdentityCredentialsEndpoint).mockImplementationOnce(async () => {
+        calls.push('endpoint')
+      })
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: vi.fn() } })
+      const mockApp = app['_app'] as any
+      mockApp.listen.mockImplementationOnce(async () => {
+        calls.push('listen')
+      })
+
+      app.run()
+
+      await vi.waitFor(() => expect(calls).toEqual(['endpoint', 'listen']))
+      expect(startWorkloadIdentityCredentialsEndpoint).toHaveBeenCalledWith(mockApp.log)
     })
 
     it('accepts both port and host options', async () => {
@@ -1618,6 +1656,165 @@ describe('BedrockAgentCoreApp', () => {
     it('handles object with data: undefined (valid SSEMessage)', () => {
       const msg = { data: undefined }
       expect(normalize(msg)).toBe(msg) // 'data' in msg is true even if value is undefined
+    })
+  })
+
+  describe('workload identity context capture', () => {
+    const encryptedContextHeader = 'x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context'
+
+    it('captures request headers before invoking the handler', async () => {
+      const calls: string[] = []
+      vi.mocked(captureWorkloadIdentityContext).mockImplementationOnce(async () => {
+        calls.push('capture')
+      })
+      const mockHandler = vi.fn(async () => {
+        calls.push('handler')
+        return {}
+      })
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
+      const mockApp = app['_app'] as any
+      app['_setupMainRoutes'](8080)
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const headers = {
+        'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123',
+        [encryptedContextHeader]: 'encrypted-context',
+      }
+      const log = { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() }
+      const mockReply = { send: vi.fn(), status: vi.fn().mockReturnThis() }
+      await invocationHandler({ body: {}, headers, log }, mockReply)
+
+      expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'session-123' }),
+        log
+      )
+      const captured = vi.mocked(captureWorkloadIdentityContext).mock.calls[0]![0]
+      expect(getEncryptedWorkloadIdentityContext(captured)).toBe('encrypted-context')
+      expect(calls).toEqual(['capture', 'handler'])
+    })
+
+    it('does not expose the encrypted context in the handler context headers', async () => {
+      const mockHandler = vi.fn(async () => ({}))
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
+      const mockApp = app['_app'] as any
+      app['_setupMainRoutes'](8080)
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const mockReq = {
+        body: {},
+        headers: {
+          'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123',
+          [encryptedContextHeader]: 'encrypted-context',
+        },
+      }
+      await invocationHandler(mockReq, { send: vi.fn(), status: vi.fn().mockReturnThis() })
+
+      expect(mockHandler).toHaveBeenCalledWith({}, expect.objectContaining({ headers: {} }))
+    })
+
+    it('attaches the encrypted context to the request context internally, readable with getContext()', async () => {
+      let observed: string | undefined
+      let ambient: unknown
+      const mockHandler = vi.fn(async (_request: unknown, _context: unknown) => {
+        ambient = getContext()
+        observed = getEncryptedWorkloadIdentityContext(getContext())
+        return {}
+      })
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
+      const mockApp = app['_app'] as any
+      app['_setupMainRoutes'](8080)
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const mockReq = {
+        body: {},
+        headers: {
+          'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123',
+          [encryptedContextHeader]: 'encrypted-context',
+        },
+      }
+      await invocationHandler(mockReq, { send: vi.fn(), status: vi.fn().mockReturnThis() })
+
+      expect(observed).toBe('encrypted-context')
+      const handlerContext = mockHandler.mock.calls[0]![1] as object
+      expect(ambient).toBe(handlerContext)
+      expectHidden(handlerContext, 'encrypted-context')
+    })
+
+    it('leaves the encrypted context undefined when the header is absent', async () => {
+      const mockHandler = vi.fn(async () => ({}))
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
+      const mockApp = app['_app'] as any
+      app['_setupMainRoutes'](8080)
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const mockReq = { body: {}, headers: { 'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123' } }
+      await invocationHandler(mockReq, { send: vi.fn(), status: vi.fn().mockReturnThis() })
+
+      const handlerContext = (mockHandler.mock.calls[0] as unknown[])[1] as { sessionId: string }
+      expect(getEncryptedWorkloadIdentityContext(handlerContext)).toBeUndefined()
+    })
+
+    it('fails the request without invoking the handler when activation fails', async () => {
+      vi.mocked(captureWorkloadIdentityContext).mockRejectedValueOnce(
+        new Error('workload identity credentials endpoint could not be started')
+      )
+      const mockHandler = vi.fn(async () => ({}))
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
+      const mockApp = app['_app'] as any
+      app['_setupMainRoutes'](8080)
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const mockReply = { send: vi.fn(), status: vi.fn().mockReturnThis(), raw: { headersSent: false } }
+      const headers = {
+        'x-amzn-bedrock-agentcore-runtime-session-id': 'session-123',
+        [encryptedContextHeader]: 'encrypted-context',
+      }
+      await invocationHandler({ body: {}, headers }, mockReply)
+
+      expect(mockReply.status).toHaveBeenCalledWith(500)
+      expect(mockHandler).not.toHaveBeenCalled()
+    })
+
+    it('does not capture requests rejected for a missing session ID', async () => {
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: vi.fn() } })
+      const mockApp = app['_app'] as any
+      app['_setupMainRoutes'](8080)
+
+      const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
+      const invocationHandler = postCall[2]
+      const mockReply = { send: vi.fn(), status: vi.fn().mockReturnThis() }
+      await invocationHandler({ body: {}, headers: { [encryptedContextHeader]: 'encrypted-context' } }, mockReply)
+
+      expect(mockReply.status).toHaveBeenCalledWith(400)
+      expect(captureWorkloadIdentityContext).not.toHaveBeenCalled()
+    })
+
+    it('captures websocket request headers before invoking the websocket handler', async () => {
+      const websocketHandler = vi.fn(async () => {})
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: vi.fn() }, websocketHandler })
+      const headers = {
+        'x-amzn-bedrock-agentcore-runtime-session-id': 'ws-session-123',
+        [encryptedContextHeader]: 'encrypted-context',
+      }
+      const log = { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() }
+
+      await app['_handleWebSocket']({ close: vi.fn() } as any, { headers, log } as any)
+
+      expect(captureWorkloadIdentityContext).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'ws-session-123' }),
+        log
+      )
+      const captured = vi.mocked(captureWorkloadIdentityContext).mock.calls[0]![0]
+      expect(getEncryptedWorkloadIdentityContext(captured)).toBe('encrypted-context')
+      expect(websocketHandler).toHaveBeenCalled()
+      const handlerContext = (websocketHandler.mock.calls[0] as unknown[])[1] as object
+      expect(handlerContext).toBe(captured)
+      expectHidden(handlerContext, 'encrypted-context')
     })
   })
 })

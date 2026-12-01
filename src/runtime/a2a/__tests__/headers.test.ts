@@ -41,6 +41,16 @@ describe('extractA2AContext', () => {
     expect(context.headers['x-custom-multi']).toBe('a, b')
   })
 
+  it('does not expose the encrypted workload identity context in the public A2A context', () => {
+    const context = extractA2AContext({
+      'x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context': 'encrypted-context',
+    })
+
+    expect(context.headers).toEqual({})
+    expect(Reflect.ownKeys(context)).not.toContain('encryptedWorkloadIdentityContext')
+    expect(JSON.stringify(context)).not.toContain('encrypted-context')
+  })
+
   it('reads the workload access token from the identity WAT header', () => {
     const context = extractA2AContext({ 'x-amz-bedrock-agentcore-identity-wat': 'wat-1' })
 
