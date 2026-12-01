@@ -1673,7 +1673,7 @@ describe('BedrockAgentCoreApp', () => {
       })
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
       const mockApp = app['_app'] as any
-      app['_setupRoutes']()
+      app['_setupMainRoutes'](8080)
 
       const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
       const invocationHandler = postCall[2]
@@ -1698,7 +1698,7 @@ describe('BedrockAgentCoreApp', () => {
       const mockHandler = vi.fn(async () => ({}))
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
       const mockApp = app['_app'] as any
-      app['_setupRoutes']()
+      app['_setupMainRoutes'](8080)
 
       const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
       const invocationHandler = postCall[2]
@@ -1724,7 +1724,7 @@ describe('BedrockAgentCoreApp', () => {
       })
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
       const mockApp = app['_app'] as any
-      app['_setupRoutes']()
+      app['_setupMainRoutes'](8080)
 
       const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
       const invocationHandler = postCall[2]
@@ -1747,7 +1747,7 @@ describe('BedrockAgentCoreApp', () => {
       const mockHandler = vi.fn(async () => ({}))
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
       const mockApp = app['_app'] as any
-      app['_setupRoutes']()
+      app['_setupMainRoutes'](8080)
 
       const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
       const invocationHandler = postCall[2]
@@ -1765,7 +1765,7 @@ describe('BedrockAgentCoreApp', () => {
       const mockHandler = vi.fn(async () => ({}))
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: mockHandler } })
       const mockApp = app['_app'] as any
-      app['_setupRoutes']()
+      app['_setupMainRoutes'](8080)
 
       const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
       const invocationHandler = postCall[2]
@@ -1783,7 +1783,7 @@ describe('BedrockAgentCoreApp', () => {
     it('does not capture requests rejected for a missing session ID', async () => {
       const app = new BedrockAgentCoreApp({ invocationHandler: { process: vi.fn() } })
       const mockApp = app['_app'] as any
-      app['_setupRoutes']()
+      app['_setupMainRoutes'](8080)
 
       const postCall = mockApp.post.mock.calls.find((call: any[]) => call[0] === '/invocations')
       const invocationHandler = postCall[2]

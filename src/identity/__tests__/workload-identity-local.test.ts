@@ -169,7 +169,7 @@ describe('workload identity credentials (local)', () => {
     })
     fastify = app['_app']
     await app['_registerPlugins']()
-    app['_setupRoutes']()
+    app['_setupMainRoutes'](8080)
     await fastify.ready()
   })
 
