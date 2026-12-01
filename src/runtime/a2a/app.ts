@@ -11,7 +11,7 @@ import type { Server } from 'http'
 import express from 'express'
 import type { Express, NextFunction, Request, Response } from 'express'
 import { DefaultRequestHandler, InMemoryTaskStore, ServerCallContext, STATE_HEADERS_KEY } from '@a2a-js/sdk/server'
-import type { AgentExecutor, ServerCallContextBuilder, TaskStore } from '@a2a-js/sdk/server'
+import type { AgentExecutor, RequestHeaders, ServerCallContextBuilder, TaskStore } from '@a2a-js/sdk/server'
 import type { AgentCard } from '@a2a-js/sdk'
 import { agentCardHandler, jsonRpcHandler, UserBuilder } from '@a2a-js/sdk/server/express'
 import type { FastifyBaseLogger } from 'fastify'
@@ -19,6 +19,15 @@ import type { FastifyBaseLogger } from 'fastify'
 import { agentCoreRuntimeUrl, buildAgentCard, withJsonRpcUrl } from './agent-card.js'
 import { extractA2AContext } from './headers.js'
 import { getContext, runWithContext } from '../context.js'
+import {
+  captureWorkloadIdentityContext,
+  startWorkloadIdentityCredentialsEndpoint,
+} from '../../identity/workload-identity-activation.js'
+import { ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER } from '../constants.js'
+import {
+  attachEncryptedWorkloadIdentityContext,
+  readEncryptedWorkloadIdentityContext,
+} from '../workload-identity-store.js'
 import type { HealthStatus, RequestContext } from '../types.js'
 
 /**
@@ -107,6 +116,13 @@ export type BuildA2AAppOptions = Omit<ServeA2AOptions, 'host'>
  * Builds the Express app via {@link buildA2AApp} and listens on the
  * resolved host and port (see {@link ServeA2AOptions} for the defaults).
  *
+ * On AgentCore Runtime, the server starts a local credentials endpoint before it listens, so that AWS
+ * SDK clients using the default provider chain, including clients created at startup, get
+ * execution-role credentials decorated with the workload identity once the first request
+ * carrying a workload identity context arrives. Until then they get base credentials with a
+ * short expiry. A client may make one more call with base credentials right after the switch,
+ * while the AWS SDK refreshes its cached credentials in the background.
+ *
  * @param options - Executor plus optional card, port, host, ping handler, task store, and context builder
  * @returns The listening HTTP server
  *
@@ -132,6 +148,9 @@ export async function serveA2A(options: ServeA2AOptions): Promise<Server> {
   const host = options.host ?? (inContainer ? '0.0.0.0' : '127.0.0.1')
   const agentCard = resolveAgentCard(options.agentCard, port)
 
+  // On AgentCore Runtime, point the default credential chain at the local credentials endpoint
+  // before serving, so clients created at startup also switch to decorated credentials
+  await startWorkloadIdentityCredentialsEndpoint(logger)
   const app = buildA2AApp({ ...options, agentCard, port })
 
   return new Promise((resolve, reject) => {
@@ -156,12 +175,18 @@ export async function serveA2A(options: ServeA2AOptions): Promise<Server> {
  * Use this directly for embedding in an existing server or for socket-less
  * testing; use {@link serveA2A} to also listen.
  *
+ * On AgentCore Runtime, building the app also starts the local credentials
+ * endpoint in the background, as {@link serveA2A} does before listening.
+ *
  * @param options - Executor plus optional card, port, ping handler, task store, and context builder
  * @returns An Express application serving the A2A contract
  */
 export function buildA2AApp(options: BuildA2AAppOptions): Express {
   const agentCard = resolveAgentCard(options.agentCard, resolvePort(options.port))
   const logger = options.logger ?? consoleLogger()
+  // Embedding apps listen themselves: start the local credentials endpoint here (no-op outside
+  // AgentCore Runtime, attempted once per process, never throws)
+  void startWorkloadIdentityCredentialsEndpoint(logger)
 
   const requestHandler = new DefaultRequestHandler(
     agentCard,
@@ -199,14 +224,20 @@ export function buildA2AApp(options: BuildA2AAppOptions): Express {
 
   // Propagate the AgentCore-injected headers into the same request context
   // used by the HTTP protocol path, so getContext() — and everything built
-  // on it, like the identity wrappers — works inside A2A executors.
+  // on it, like the identity wrappers — works inside A2A executors. The
+  // workload identity context is captured first, before any agent code runs.
   app.use('/', (req: Request, _res: Response, next: NextFunction): void => {
     if (req.method !== 'POST') {
       next()
       return
     }
     const context: RequestContext = { ...extractA2AContext(req.headers), log: asFastifyLogger(logger) }
-    runWithContext(context, next)
+    // Kept off the context object executors see, as on the HTTP protocol path
+    attachEncryptedWorkloadIdentityContext(context, readEncryptedWorkloadIdentityContext(req.headers))
+    // A synchronous throw from runWithContext or next must reach Express, not become an unhandled rejection
+    void captureWorkloadIdentityContext(context, logger)
+      .then(() => runWithContext(context, next), next)
+      .catch(next)
   })
 
   app.use(
@@ -230,7 +261,8 @@ export function buildA2AApp(options: BuildA2AAppOptions): Express {
  * context.
  *
  * State keys: `headers`, `requestId`, and — when present — `sessionId`,
- * `workloadAccessToken`, and `oauth2CallbackUrl`.
+ * `workloadAccessToken`, and `oauth2CallbackUrl`. The encrypted workload
+ * identity context header is left out of `headers`.
  *
  * @param options - Header and identity data provided by the JSON-RPC handler
  * @returns A ServerCallContext carrying the Bedrock fields in its state map
@@ -241,7 +273,7 @@ export const bedrockCallContextBuilder: ServerCallContextBuilder = (options) => 
   const bedrock = getContext() ?? { ...extractA2AContext(options.headers), log: asFastifyLogger(consoleLogger()) }
 
   const state = new Map<string, unknown>()
-  state.set(STATE_HEADERS_KEY, options.headers)
+  state.set(STATE_HEADERS_KEY, withoutWorkloadIdentityContext(options.headers))
   state.set('requestId', bedrock.requestId)
   if (bedrock.sessionId) {
     state.set('sessionId', bedrock.sessionId)
@@ -260,6 +292,17 @@ export const bedrockCallContextBuilder: ServerCallContextBuilder = (options) => 
     ...(options.requestedVersion !== undefined && { requestedVersion: options.requestedVersion }),
     state,
   })
+}
+
+/**
+ * The workload identity context is read by the SDK and kept out of the
+ * headers exposed to agent code. Matched case-insensitively, as header names
+ * are.
+ */
+function withoutWorkloadIdentityContext(headers: RequestHeaders): RequestHeaders {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => name.toLowerCase() !== ENCRYPTED_WORKLOAD_IDENTITY_CONTEXT_HEADER)
+  )
 }
 
 function resolveAgentCard(provided: AgentCard | undefined, port: number): AgentCard {
