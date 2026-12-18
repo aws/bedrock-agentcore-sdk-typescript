@@ -35,8 +35,8 @@ vi.mock('crypto', () => ({
   randomBytes: vi.fn((size: number) => Buffer.from('a'.repeat(size))),
 }))
 
-// Mock SignatureV4 from @aws-sdk/signature-v4
-vi.mock('@aws-sdk/signature-v4', () => ({
+// Mock SignatureV4 from @smithy/signature-v4
+vi.mock('@smithy/signature-v4', () => ({
   SignatureV4: vi.fn(function (this: any) {
     this.sign = vi.fn(async (request: any) => ({
       ...request,
@@ -593,7 +593,7 @@ describe('RuntimeClient', () => {
     })
 
     it('embeds sessionId in the request signed by presign', async () => {
-      const { SignatureV4 } = await import('@aws-sdk/signature-v4')
+      const { SignatureV4 } = await import('@smithy/signature-v4')
       await client.connectShellPresigned({
         runtimeArn: validArn,
         shellId: 'my-shell',
