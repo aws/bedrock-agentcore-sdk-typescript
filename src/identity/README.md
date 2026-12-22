@@ -4,7 +4,7 @@ TypeScript SDK for Amazon Bedrock AgentCore Identity - identity and credential m
 
 ## Features
 
-- **OAuth2 Authentication**: Automatic token fetching for external services (M2M and USER_FEDERATION flows)
+- **OAuth2 Authentication**: Automatic token fetching for external services (M2M, USER_FEDERATION, and ON_BEHALF_OF_TOKEN_EXCHANGE flows)
 - **API Key Authentication**: Automatic API key retrieval from secure token vault
 
 ## Installation
@@ -98,8 +98,8 @@ Wraps a function to automatically fetch and inject OAuth2 token.
 - `workloadIdentityToken` - Workload access token (from context)
 - `providerName` - Name of OAuth2 provider
 - `scopes` - OAuth2 scopes to request
-- `authFlow` - 'M2M' or 'USER_FEDERATION'
-- `onAuthUrl` - Callback for authorization URL (USER_FEDERATION)
+- `authFlow` - 'M2M', 'USER_FEDERATION', or 'ON_BEHALF_OF_TOKEN_EXCHANGE'
+- `onAuthUrl` - Callback for authorization URL (USER_FEDERATION); awaited before polling if async
 - `forceAuthentication` - Force re-authentication
 - `callbackUrl` - OAuth2 callback URL
 - `customState` - Custom state for validation

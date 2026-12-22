@@ -6,7 +6,7 @@
  *
  * @example HOF wrapper usage
  * ```typescript
- * import { withAccessToken } from '@aws/bedrock-agentcore-sdk';
+ * import { withAccessToken } from 'bedrock-agentcore/identity';
  *
  * const myTool = withAccessToken({
  *   providerName: 'github',
