@@ -94,6 +94,42 @@ describe('IdentityClient', () => {
       expect(mockSend).toHaveBeenCalledTimes(2)
     })
 
+    it('awaits async onAuthUrl callback before polling starts', async () => {
+      const client = new IdentityClient()
+      let resolveAuthUrl!: () => void
+      const onAuthUrl = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveAuthUrl = resolve
+          })
+      )
+
+      const mockSend = vi
+        .fn()
+        .mockResolvedValueOnce({ authorizationUrl: 'https://auth.example.com', sessionUri: 'session-123' })
+        .mockResolvedValueOnce({ accessToken: 'mock-token' })
+      ;(client as any).dataPlaneClient.send = mockSend
+
+      const tokenPromise = client.getOAuth2Token({
+        providerName: 'test-provider',
+        scopes: ['read'],
+        authFlow: 'USER_FEDERATION',
+        workloadIdentityToken: 'workload-token',
+        onAuthUrl,
+      })
+
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(onAuthUrl).toHaveBeenCalledWith('https://auth.example.com')
+      expect(mockSend).toHaveBeenCalledTimes(1)
+
+      resolveAuthUrl()
+      await vi.advanceTimersByTimeAsync(5000)
+      const token = await tokenPromise
+
+      expect(token).toBe('mock-token')
+      expect(mockSend).toHaveBeenCalledTimes(2)
+    })
+
     it('should poll multiple times until token is available', async () => {
       const client = new IdentityClient()
 
