@@ -654,7 +654,7 @@ describe('GatewayMcpBackend over MCP', () => {
     await expect(backendFor({ fetchImpl }).search({ query: 'q' })).resolves.toEqual({ results: [] })
   })
 
-  it('joins a data field split over several lines, as SSE framing requires', async () => {
+  it.each(['', '   \n', '\t\n'])('joins data lines across ignored SSE fields %j', async (field) => {
     const fetchImpl: FetchLike = async (_url, init) => {
       const body = JSON.parse(String(init.body))
       if (body.method === 'notifications/initialized') {
@@ -665,7 +665,7 @@ describe('GatewayMcpBackend over MCP', () => {
       const at = encoded.indexOf(',') + 1
       // One event whose data field arrives as two lines. Joined with a newline they are
       // valid JSON; read independently neither line is.
-      const event = `event: message\ndata: ${encoded.slice(0, at)}\ndata: ${encoded.slice(at)}\n\n`
+      const event = `event: message\ndata: ${encoded.slice(0, at)}\n${field}data: ${encoded.slice(at)}\n\n`
       return new Response(event, { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
 

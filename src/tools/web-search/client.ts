@@ -796,7 +796,7 @@ function* sseMessages(text: string): Generator<JsonRpcReply> {
       buffer.push(value.startsWith(' ') ? value.slice(1) : value)
       continue
     }
-    if (line.trim()) {
+    if (line !== '') {
       // Any other SSE field (event:, id:, retry:) or a comment line.
       continue
     }
