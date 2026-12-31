@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { InvokeCodeInterpreterCommand } from '@aws-sdk/client-bedrock-agentcore'
+import {
+  InvokeCodeInterpreterCommand,
+  StartCodeInterpreterSessionCommand,
+  BedrockAgentCoreClient,
+} from '@aws-sdk/client-bedrock-agentcore'
 import { CodeInterpreter } from '../client.js'
 import { WriteFilesParamsSchema } from '../types.js'
 
@@ -241,6 +245,12 @@ describe('CodeInterpreter', () => {
       expect(session.description).toBe('Test description')
     })
 
+    it('rejects a second explicit start while the first is pending', async () => {
+      const first = interpreter.startSession({ sessionName: 'first' })
+      await expect(interpreter.startSession({ sessionName: 'second' })).rejects.toThrow(/in progress/)
+      await expect(first).resolves.toMatchObject({ sessionName: 'first' })
+    })
+
     it('throws error when session already active', async () => {
       await interpreter.startSession()
 
@@ -294,6 +304,26 @@ describe('CodeInterpreter', () => {
 
       expect(result).toBeDefined()
       expect(result).toContain('Output')
+    })
+
+    it('shares one session across concurrent first invocations', async () => {
+      vi.mocked(StartCodeInterpreterSessionCommand).mockClear()
+      vi.mocked(InvokeCodeInterpreterCommand).mockClear()
+      await Promise.all([interpreter.executeCode({ code: 'print(1)' }), interpreter.listFiles()])
+
+      expect(StartCodeInterpreterSessionCommand).toHaveBeenCalledTimes(1)
+      const calls = vi.mocked(InvokeCodeInterpreterCommand).mock.calls
+      expect(calls).toHaveLength(2)
+      expect(calls[0]![0].sessionId).toBeDefined()
+      expect(calls[1]![0].sessionId).toBe(calls[0]![0].sessionId)
+    })
+
+    it('allows retry after a shared session start fails', async () => {
+      const send = vi.mocked(BedrockAgentCoreClient).mock.instances.at(-1)!.send
+      vi.mocked(send).mockRejectedValueOnce(new Error('start failed'))
+      const results = await Promise.allSettled([interpreter.executeCode({ code: 'print(1)' }), interpreter.listFiles()])
+      expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected'])
+      await expect(interpreter.executeCode({ code: 'print(2)' })).resolves.toContain('Output')
     })
 
     it('defaults to Python language', async () => {
