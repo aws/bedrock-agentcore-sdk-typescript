@@ -54,6 +54,7 @@ export class CodeInterpreter {
 
   private _client: BedrockAgentCoreClient
   private _session: SessionInfo | null = null
+  private _starting: Promise<SessionInfo> | null = null
   private _credentialsProvider: AwsCredentialIdentityProvider | undefined = undefined
 
   /**
@@ -97,6 +98,23 @@ export class CodeInterpreter {
       throw new Error('Session already active. Call stopSession() first.')
     }
 
+    if (this._starting) {
+      throw new Error('Session start already in progress.')
+    }
+
+    this._starting = this._startSession(params)
+    try {
+      return await this._starting
+    } finally {
+      this._starting = null
+    }
+  }
+
+  private async _ensureSession(): Promise<SessionInfo> {
+    return this._session ?? this._starting ?? this.startSession()
+  }
+
+  private async _startSession(params?: StartSessionParams): Promise<SessionInfo> {
     const sessionName = params?.sessionName ?? DEFAULT_SESSION_NAME
 
     // Call AWS SDK to start the session
@@ -273,14 +291,12 @@ export class CodeInterpreter {
    * ```
    */
   async executeCode(params: ExecuteCodeParams): Promise<string> {
-    if (!this._session) {
-      await this.startSession()
-    }
+    const session = await this._ensureSession()
 
     try {
       const command = new InvokeCodeInterpreterCommand({
         codeInterpreterIdentifier: this.identifier,
-        sessionId: this._session!.sessionId,
+        sessionId: session.sessionId,
         name: 'executeCode',
         arguments: {
           code: params.code,
@@ -317,14 +333,12 @@ export class CodeInterpreter {
    * ```
    */
   async executeCommand(params: ExecuteCommandParams): Promise<string> {
-    if (!this._session) {
-      await this.startSession()
-    }
+    const session = await this._ensureSession()
 
     try {
       const command = new InvokeCodeInterpreterCommand({
         codeInterpreterIdentifier: this.identifier,
-        sessionId: this._session!.sessionId,
+        sessionId: session.sessionId,
         name: 'executeCommand',
         arguments: {
           command: params.command,
@@ -359,14 +373,12 @@ export class CodeInterpreter {
    * ```
    */
   async readFiles(params: ReadFilesParams): Promise<string> {
-    if (!this._session) {
-      await this.startSession()
-    }
+    const session = await this._ensureSession()
 
     try {
       const command = new InvokeCodeInterpreterCommand({
         codeInterpreterIdentifier: this.identifier,
-        sessionId: this._session!.sessionId,
+        sessionId: session.sessionId,
         name: 'readFiles',
         arguments: {
           paths: params.paths,
@@ -401,14 +413,12 @@ export class CodeInterpreter {
    * ```
    */
   async writeFiles(params: WriteFilesParams): Promise<string> {
-    if (!this._session) {
-      await this.startSession()
-    }
+    const session = await this._ensureSession()
 
     try {
       const command = new InvokeCodeInterpreterCommand({
         codeInterpreterIdentifier: this.identifier,
-        sessionId: this._session!.sessionId,
+        sessionId: session.sessionId,
         name: 'writeFiles',
         arguments: {
           content: params.files.map((f) =>
@@ -439,14 +449,12 @@ export class CodeInterpreter {
    * ```
    */
   async listFiles(params?: ListFilesParams): Promise<string> {
-    if (!this._session) {
-      await this.startSession()
-    }
+    const session = await this._ensureSession()
 
     try {
       const command = new InvokeCodeInterpreterCommand({
         codeInterpreterIdentifier: this.identifier,
-        sessionId: this._session!.sessionId,
+        sessionId: session.sessionId,
         name: 'listFiles',
         arguments: {
           directoryPath: params?.path ?? '.',
@@ -477,14 +485,12 @@ export class CodeInterpreter {
    * ```
    */
   async removeFiles(params: RemoveFilesParams): Promise<string> {
-    if (!this._session) {
-      await this.startSession()
-    }
+    const session = await this._ensureSession()
 
     try {
       const command = new InvokeCodeInterpreterCommand({
         codeInterpreterIdentifier: this.identifier,
-        sessionId: this._session!.sessionId,
+        sessionId: session.sessionId,
         name: 'removeFiles',
         arguments: {
           paths: params.paths,
