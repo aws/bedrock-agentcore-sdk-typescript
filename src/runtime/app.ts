@@ -195,6 +195,9 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
    * Get current ping status based on priority system.
    * Priority: Forced \> Custom Handler \> Automatic
    *
+   * This method is synchronous, so it can't wait for an async custom handler and returns `Healthy` for it.
+   * `GET /ping` awaits the handler and reports its result.
+   *
    * @returns Current health status
    */
   public getCurrentPingStatus(): HealthStatus {
@@ -207,23 +210,19 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
     if (this._pingHandler) {
       try {
         const result = this._pingHandler()
-        // Handle both sync and async handlers
-        return result instanceof Promise ? 'Healthy' : result
+        if (result instanceof Promise) {
+          // The result is not used here, but an unhandled rejection would end the process
+          result.catch(() => this._app.log.warn('Custom ping handler failed'))
+          return 'Healthy'
+        }
+        return result
       } catch {
         this._app.log.warn('Custom ping handler failed, falling back to automatic')
       }
     }
 
     // Priority 3: Automatic based on active tasks
-    const status: HealthStatus = this._activeTasksMap.size > 0 ? 'HealthyBusy' : 'Healthy'
-
-    // Track status changes
-    if (!this._lastKnownStatus || this._lastKnownStatus !== status) {
-      this._lastKnownStatus = status
-      this._lastStatusUpdateTime = Date.now()
-    }
-
-    return status
+    return this._getAutomaticPingStatus()
   }
 
   /**
@@ -440,12 +439,46 @@ export class BedrockAgentCoreApp<TSchema extends z.ZodSchema = z.ZodSchema<unkno
    * @param reply - Fastify reply object
    */
   private async _handlePing(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const status = this.getCurrentPingStatus()
+    const status = await this._resolvePingStatus()
     const response: HealthCheckResponse = {
       status,
       time_of_last_update: Math.floor(this._lastStatusUpdateTime / 1000),
     }
     await reply.send(response)
+  }
+
+  /**
+   * Gets the status to report for `GET /ping`, awaiting the custom ping handler if there is one.
+   *
+   * @returns Current health status
+   */
+  private async _resolvePingStatus(): Promise<HealthStatus> {
+    if (this._forcedPingStatus || !this._pingHandler) {
+      return this.getCurrentPingStatus()
+    }
+    try {
+      return await this._pingHandler()
+    } catch {
+      this._app.log.warn('Custom ping handler failed, falling back to automatic')
+      return this._getAutomaticPingStatus()
+    }
+  }
+
+  /**
+   * Gets the status based on active tasks, and records when it changes.
+   *
+   * @returns `HealthyBusy` while a task is active, `Healthy` otherwise
+   */
+  private _getAutomaticPingStatus(): HealthStatus {
+    const status: HealthStatus = this._activeTasksMap.size > 0 ? 'HealthyBusy' : 'Healthy'
+
+    // Track status changes
+    if (!this._lastKnownStatus || this._lastKnownStatus !== status) {
+      this._lastKnownStatus = status
+      this._lastStatusUpdateTime = Date.now()
+    }
+
+    return status
   }
 
   /**

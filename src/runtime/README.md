@@ -306,6 +306,8 @@ const app = new BedrockAgentCoreApp({
 app.run()
 ```
 
+The handler can also be async: `GET /ping` waits for its result, so keep it fast. If the handler throws or rejects, `/ping` falls back to the status based on active tasks.
+
 ### Task Introspection
 
 Query active tasks for monitoring and debugging:
