@@ -26,6 +26,7 @@ vi.mock('fastify', () => {
       log: {
         error: vi.fn(),
         info: vi.fn(),
+        warn: vi.fn(),
       },
     }
   })
@@ -471,6 +472,39 @@ describe('BedrockAgentCoreApp', () => {
         status: expect.stringMatching(/^(Healthy|HealthyBusy)$/),
         time_of_last_update: expect.any(Number),
       })
+    })
+
+    async function ping(app: BedrockAgentCoreApp): Promise<unknown> {
+      app['_setupMainRoutes'](8080)
+      const getCall = (app['_app'] as any).get.mock.calls.find((call: any[]) => call[0] === '/ping')
+      const mockReply = { send: vi.fn() }
+      await getCall[1]({}, mockReply)
+      return mockReply.send.mock.calls[0]![0].status
+    }
+
+    it('reports the status an async custom handler resolves to', async () => {
+      const app = new BedrockAgentCoreApp({
+        invocationHandler: { process: async () => 'test response' },
+        pingHandler: async () => 'HealthyBusy' as const,
+      })
+
+      expect(await ping(app)).toBe('HealthyBusy')
+    })
+
+    it.each([
+      ['rejects', async (): Promise<never> => Promise.reject(new Error('database unreachable'))],
+      [
+        'throws',
+        (): never => {
+          throw new Error('database unreachable')
+        },
+      ],
+    ])('falls back to automatic status when the custom handler %s', async (_name, pingHandler) => {
+      const app = new BedrockAgentCoreApp({ invocationHandler: { process: async () => 'test response' }, pingHandler })
+      app.addAsyncTask('test-task')
+
+      expect(await ping(app)).toBe('HealthyBusy')
+      expect(app['_app'].log.warn).toHaveBeenCalledWith('Custom ping handler failed, falling back to automatic')
     })
   })
 
@@ -1179,6 +1213,16 @@ describe('BedrockAgentCoreApp', () => {
       app.addAsyncTask('test-task')
 
       expect(app.getCurrentPingStatus()).toBe('Healthy')
+    })
+
+    it('handles the rejection of an async custom handler', async () => {
+      const app = new BedrockAgentCoreApp({
+        invocationHandler: { process: async () => 'test' },
+        pingHandler: async () => Promise.reject(new Error('database unreachable')),
+      })
+
+      expect(app.getCurrentPingStatus()).toBe('Healthy')
+      await vi.waitFor(() => expect(app['_app'].log.warn).toHaveBeenCalledWith('Custom ping handler failed'))
     })
   })
 
